@@ -1,0 +1,179 @@
+import type { AgentId, ChatAgent, SharedChat, CanonicalMessage, CanonicalSession, CanonicalSessionSummary } from './ir';
+
+export type ContinueMode = 'native-session' | 'api-handoff' | 'prompt-handoff';
+
+export interface AgentInfo {
+  id: AgentId;
+  name: string;
+  tagline: string;
+  accentColor: string;
+  installed: boolean;
+  sessionCount: number;
+  storagePath: string;
+  continueMode: ContinueMode;
+  continueLabel: string;
+  continueDescription: string;
+}
+
+export type TransferMode = 'smart' | 'active-context' | 'full-history' | 'recent-turns';
+
+export interface HandoffOptions {
+  /** Target agent to continue the session in */
+  targetAgent: AgentId;
+  /** Smart by default. Other modes use the active window, history archive or recent messages. */
+  transferMode?: TransferMode;
+  /** Used only when transferMode === 'recent-turns' */
+  recentTurns?: number;
+  /** Optional custom instruction appended for the target agent */
+  extraInstruction?: string;
+  /** Whether to immediately launch the target app / terminal after conversion */
+  autoLaunch?: boolean;
+  /** Prefer launching desktop GUI app or terminal CLI when target supports both */
+  launchTarget?: 'desktop' | 'cli';
+  /** Optional override workspace directory */
+  workspaceOverride?: string;
+}
+
+export interface HandoffResult {
+  success: boolean;
+  sourceUid: string;
+  targetAgent: AgentId;
+  mode: ContinueMode;
+  /** Newly created native session ID if target supports native session writing */
+  createdSessionId?: string;
+  /** Newly written native session file path if applicable */
+  createdSessionPath?: string;
+  /** Normalized IR JSON path saved in ~/.agent-session-hub */
+  irArchivePath: string;
+  /** Full Markdown transcript path saved in ~/.agent-session-hub */
+  markdownArchivePath: string;
+  /** Ready-to-use handoff prompt (also copied to clipboard when applicable) */
+  handoffPrompt: string;
+  /** Optional concise file-reference prompt (3 lines pointing to the saved handoff file) */
+  shortPrompt?: string;
+  /** Optional custom URI deep link (e.g. antigravity://open?prompt=...) */
+  deepLinkUrl?: string;
+  /** Command that can be run in terminal (e.g. codex resume <id> or agy -i ...) */
+  launchCommand?: string;
+  /** Working directory for launchCommand */
+  launchCwd?: string;
+  /** Human-readable status summary */
+  message: string;
+  launched: boolean;
+}
+
+export interface ChatUpdate {
+  desktop?: ChatAgent;
+  uid: string;
+  shared: SharedChat;
+  offset: number;
+  messages: CanonicalMessage[];
+  running?: { agent: ChatAgent; request: string; preview: string; stopping?: boolean };
+  failure?: { request: string; error: string };
+}
+
+export interface PanelMessage {
+  agent: ChatAgent;
+  id: string;
+  role: 'user' | 'assistant';
+  timestamp?: string;
+  text: string;
+  progress?: boolean;
+  images?: string[];
+}
+
+export interface HistoryPanelData {
+  project: string;
+  rows: PanelMessage[];
+}
+
+export interface AppLink {
+  id: string;
+  thread: string;
+  workspace: string;
+  codex: { id: string; title: string };
+  antigravity: { id: string; title: string };
+}
+
+export interface NativeSyncStatus {
+  pending: Record<ChatAgent, number>;
+  written: Record<ChatAgent, number>;
+  lastWrite?: string;
+  error?: string;
+}
+
+export interface AppLinkStatus extends AppLink {
+  nativeSync?: NativeSyncStatus;
+  status: Record<ChatAgent, {
+    seen?: string; injected?: string; error?: string; batch?: string; count?: number;
+    recorded?: boolean; replied?: boolean; pending?: number;
+  }>;
+}
+
+export interface HubOverview {
+  appLinks: AppLinkStatus[];
+  chatAgents: ChatAgent[];
+  platform: NodeJS.Platform;
+  hubDataDir: string;
+  mcpServerEntryPath: string;
+  agents: AgentInfo[];
+  sessions: CanonicalSessionSummary[];
+  workspaces: string[];
+  indexedAt: string;
+}
+
+export interface LocalFilePreview {
+  path: string;
+  fileName: string;
+  isMarkdown: boolean;
+  content: string;
+  truncated: boolean;
+}
+
+export interface NativeCopyRequest {
+  uids: string[];
+  target: ChatAgent;
+}
+
+export interface NativeCopyPreview {
+  version: string;
+  count: number;
+  chars: number;
+  turns: number;
+  images: number;
+  omitted: number;
+  overlap: number;
+  existing?: string;
+  added?: number;
+  blocked?: string;
+  sample: { role: 'user' | 'assistant'; text: string }[];
+}
+
+export interface SessionHubApi {
+  previewNativeCopy: (request: NativeCopyRequest) => Promise<NativeCopyPreview>;
+  createNativeCopy: (request: NativeCopyRequest, version: string) => Promise<string>;
+  openNativeCopy: (target: ChatAgent, id: string) => Promise<void>;
+  panelUrl: (id: string) => Promise<string>;
+  setNativeSync: (id: string, enabled: boolean) => Promise<AppLinkStatus[]>;
+  listAppLinks: () => Promise<AppLinkStatus[]>;
+  linkApps: (codex: string, antigravity: string, thread?: string) => Promise<AppLinkStatus[]>;
+  unlinkApps: (id: string) => Promise<AppLinkStatus[]>;
+  createChat: (sourceUid?: string) => Promise<CanonicalSessionSummary | null>;
+  syncChat: (uid: string, offset: number) => Promise<ChatUpdate>;
+  openDesktopChat: (uid: string, agent: ChatAgent, text: string) => Promise<boolean>;
+  cancelDesktopChat: (uid: string) => Promise<void>;
+  previewChat: (uid: string, agent: ChatAgent, text: string, desktop?: boolean) => Promise<string>;
+  sendChat: (uid: string, agent: ChatAgent, request: string, offset: number, reset?: boolean) => Promise<ChatUpdate>;
+  stopChat: (uid: string) => Promise<void>;
+  getOverview: (forceRefresh?: boolean) => Promise<HubOverview>;
+  getSession: (uid: string) => Promise<CanonicalSession | null>;
+  searchSessions: (query: string, agent?: AgentId | 'all', workspace?: string) => Promise<CanonicalSessionSummary[]>;
+  continueInAgent: (uid: string, options: HandoffOptions) => Promise<HandoffResult>;
+  exportSessionIr: (uid: string) => Promise<{ irPath: string; markdownPath: string }>;
+  copyText: (text: string) => Promise<boolean>;
+  revealInFolder: (filePath: string) => Promise<void>;
+  openPathExternal: (target: string) => Promise<void>;
+  launchTerminalCommand: (command: string, cwd?: string) => Promise<boolean>;
+  readLocalFile: (rawPathOrUri: string) => Promise<LocalFilePreview | null>;
+  getMcpConfigSnippet: () => Promise<string>;
+}

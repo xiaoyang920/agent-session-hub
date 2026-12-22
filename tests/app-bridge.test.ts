@@ -1,0 +1,193 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { execSync } from 'node:child_process';
+import test, { type TestContext } from 'node:test';
+import { SessionHubRegistry } from '../src/core/registry';
+import { HistoryPanel } from '../src/core/history-panel';
+import { selectTurns } from '../src/core/native-hook';
+
+const row = (obj: unknown) => JSON.stringify(obj) + '\n';
+const message = (role: string, text: string) => row({ type: 'response_item', payload: {
+  type: 'message', role, content: [{ type: 'input_text', text }],
+} });
+function setup(t: TestContext) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'app bridge ')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const reg = new SessionHubRegistry(home);
+  const cx = path.join(reg.paths.codexSessionsDir, 'cx.jsonl');
+  const ag = path.join(reg.paths.antigravityBrainDir, 'ag/.system_generated/logs/transcript.jsonl');
+  const agConfig = path.join(home, '.gemini/config/hooks.json');
+  const cxConfig = path.join(home, '.codex/hooks.json');
+  for (const f of [cx, ag, agConfig]) fs.mkdirSync(path.dirname(f), { recursive: true });
+  const header = row({ type: 'session_meta', payload: { id: 'cx', cwd: home } });
+  fs.writeFileSync(cx, header + message('user', '必须兼容旧客户端') + message('developer', 'private') +
+    message('assistant', '已完成界面 token=private') + row({ type: 'response_item', payload: { type: 'function_call_output', output: 'private' } }));
+  fs.writeFileSync(ag, row({ type: 'USER_INPUT', content: '<USER_REQUEST>检查登录</USER_REQUEST><ADDITIONAL_METADATA>private</ADDITIONAL_METADATA>' }) +
+    row({ type: 'PLANNER_RESPONSE', content: '登录已修好' }) + row({ type: 'SYSTEM_MESSAGE', content: 'private' }));
+  const unrelated = { hooks: [{ type: 'command', command: 'echo preserved' }] };
+  fs.writeFileSync(cxConfig, row({ hooks: { UserPromptSubmit: [unrelated] } }));
+  fs.writeFileSync(agConfig, row({ another: { Stop: [] } }));
+  reg.refreshIndex();
+  const c = reg.getSession('codex:cx')!;
+  const a = reg.getSession('antigravity:ag')!;
+  a.workspacePath = home;
+  const read = (f: string) => JSON.parse(fs.readFileSync(f, 'utf8'));
+  const codex = { hook_event_name: 'UserPromptSubmit', session_id: 'cx', cwd: home, transcript_path: cx };
+  const gravity = { hookEventName: 'PreInvocation', conversationId: 'ag', workspacePaths: [home], transcriptPath: ag, invocationNum: 0 };
+  const invoke = (event: object) => {
+    const cmd = 'session_id' in event ? read(cxConfig).hooks.UserPromptSubmit[1].hooks[0].command :
+      read(agConfig)['agent-session-hub'].PreInvocation[0].command;
+    return JSON.parse(execSync(cmd, { cwd: home, input: JSON.stringify(event), encoding: 'utf8', timeout: 4000 }));
+  };
+  return { home, reg, cx, ag, cxConfig, agConfig, c, a, codex, gravity, invoke, read, unrelated, header };
+}
+
+test('installed App hooks work with Hub closed, exchange visible deltas and preserve unrelated hooks', t => {
+  const { home, reg, cx, ag, c, a, codex, gravity, invoke, read, cxConfig, agConfig, unrelated, header } = setup(t);
+  const [pair] = reg.bridge.connect(c, a);
+  assert.throws(() => reg.bridge.connect(c, a), /关联/);
+  assert.deepEqual(invoke({ ...codex, session_id: 'other' }), {});
+  assert.deepEqual(invoke({ ...codex, agent_id: 'subagent' }), {});
+  assert.deepEqual(invoke({ ...gravity, rootConversationId: 'parent' }), {});
+  assert.deepEqual(invoke({ ...gravity, transcriptPath: cx }), {});
+  const first = invoke(gravity).injectSteps[0].systemMessage.systemMessage;
+  assert.match(first, /必须兼容旧客户端/);
+  assert.match(first, /已完成界面/);
+  assert.doesNotMatch(first, /private/);
+  assert.deepEqual(invoke({ ...gravity, invocationNum: 1 }), {});
+  const second = invoke(codex).hookSpecificOutput;
+  assert.equal(second.hookEventName, 'UserPromptSubmit');
+  assert.match(second.additionalContext, /登录已修好/);
+  assert.doesNotMatch(second.additionalContext, /private/);
+  assert.deepEqual(invoke(codex), {});
+  fs.appendFileSync(cx, message('developer', second.additionalContext) + message('user', '新的需求') + message('assistant', '修订完成'));
+  const third = invoke(gravity).injectSteps[0].systemMessage.systemMessage;
+  assert.match(third, /新的需求/);
+  assert.doesNotMatch(third, /登录已修好|必须兼容/);
+  fs.appendFileSync(ag, row({ type: 'SYSTEM_MESSAGE', content: third }) + '{"type":"PLANNER_RESPONSE","content":"');
+  assert.deepEqual(invoke(codex), {});
+  fs.appendFileSync(ag, '补充测试"}\n');
+  assert.match(invoke(codex).hookSpecificOutput.additionalContext, /补充测试/);
+  const updated = new SessionHubRegistry(home);
+  const status = updated.bridge.list()[0].status;
+  assert.ok(status.codex.injected && status.antigravity.injected);
+  const timeline = updated.chats.sync(pair.thread, 0);
+  assert.ok(timeline.messages.some(m => m.text === '修订完成' && m.authorAgent === 'codex'));
+  assert.ok(timeline.messages.some(m => m.text === '补充测试' && m.authorAgent === 'antigravity'));
+  const newLog = path.join(path.dirname(cx), 'rollover-cx.jsonl');
+  fs.writeFileSync(newLog, header + message('user', '压缩后继续'));
+  invoke({ ...codex, transcript_path: newLog });
+  assert.match(invoke(gravity).injectSteps[0].systemMessage.systemMessage, /压缩后继续/);
+  updated.bridge.disconnect(pair.id);
+  assert.deepEqual(read(cxConfig).hooks.UserPromptSubmit, [unrelated]);
+  assert.deepEqual(read(agConfig), { another: { Stop: [] } });
+  fs.appendFileSync(ag, row({ type: 'PLANNER_RESPONSE', content: '断开后消息' }));
+  assert.equal(updated.chats.sync(pair.thread, timeline.messages.length).messages.length, 0);
+});
+
+test('pairing rejects another workspace and malformed config without replacing existing settings', t => {
+  const { reg, c, a, agConfig, cxConfig } = setup(t);
+  const old = fs.readFileSync(cxConfig);
+  assert.throws(() => reg.bridge.connect(c, { ...a, workspacePath: '/' }), /目录/);
+  fs.writeFileSync(agConfig, 'invalid');
+  assert.throws(() => reg.bridge.connect(c, a));
+  assert.deepEqual(fs.readFileSync(cxConfig), old);
+  assert.equal(fs.readFileSync(agConfig, 'utf8'), 'invalid');
+  assert.deepEqual(reg.bridge.list(), []);
+});
+
+test('smart hook selection bounds oversized turns and retains the latest request and result', () => {
+  const text = JSON.stringify(selectTurns([{ role: 'user', text: '必须保留接口' },
+    { role: 'user', text: '最新要求' + 'a'.repeat(50000) },
+    { role: 'assistant', phase: 'commentary', text: 'private' },
+    { role: 'assistant', text: 'b'.repeat(50000) + '最终结果' }]));
+  assert.ok(text.length < 10000);
+  assert.match(text, /最新要求/);
+  assert.match(text, /最终结果/);
+  assert.match(text, /必须保留接口/);
+  assert.doesNotMatch(text, /private/);
+});
+
+test('a workspace change suspends both directions, even when settings later become invalid', t => {
+  const { reg, c, a, gravity, invoke, codex, agConfig } = setup(t);
+  const [pair] = reg.bridge.connect(c, a);
+  assert.deepEqual(invoke({ ...gravity, workspacePaths: ['/'] }), {});
+  assert.match(reg.bridge.list()[0].status.antigravity.error!, /目录/);
+  assert.deepEqual(invoke(codex), {});
+  assert.deepEqual(invoke(gravity), {});
+  fs.writeFileSync(agConfig, '{');
+  assert.throws(() => reg.bridge.disconnect(pair.id), /已断开/);
+  assert.deepEqual(reg.bridge.list(), []);
+  assert.deepEqual(invoke(codex), {});
+});
+
+test('visible receipts require native evidence and do not loop back as user requests', t => {
+  const { reg, c, a, gravity, invoke, codex, ag, cx } = setup(t);
+  const [pair] = reg.bridge.connect(c, a);
+  assert.ok(pair.status.antigravity.pending);
+  const full = path.join(path.dirname(ag), 'transcript_full.jsonl');
+  fs.copyFileSync(ag, full);
+  const result = invoke({ ...gravity, transcriptPath: full });
+  const notice = result.injectSteps[1].userMessage;
+  const first = reg.bridge.list()[0].status.antigravity;
+  assert.equal(first.recorded, false);
+  assert.equal(first.replied, false);
+  assert.equal(first.pending, undefined);
+  assert.match(first.batch!, /^[0-9A-F]{8}$/);
+  assert.ok(notice.includes(first.batch!) && notice.includes('已完成界面'));
+  assert.doesNotMatch(notice, /private/);
+  fs.appendFileSync(ag, row({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: first.batch }));
+  assert.equal(reg.bridge.list()[0].status.antigravity.recorded, false);
+  fs.appendFileSync(ag, row({ type: 'USER_INPUT', source: 'SYSTEM_SDK', content: '<USER_REQUEST>\n' + notice + '\n</USER_REQUEST>' }));
+  assert.equal(reg.bridge.list()[0].status.antigravity.recorded, true);
+  assert.equal(reg.bridge.list()[0].status.antigravity.replied, false);
+  fs.appendFileSync(ag, row({ type: 'PLANNER_RESPONSE', content: '本次批次 ' + first.batch }));
+  assert.ok(reg.bridge.list()[0].status.antigravity.replied);
+  const reverse = invoke(codex);
+  assert.match(reverse.systemMessage, /来自 Antigravity/);
+  assert.match(reverse.hookSpecificOutput.additionalContext, /本次批次/);
+  assert.doesNotMatch(reverse.hookSpecificOutput.additionalContext, /已完成界面|自动同步的历史引用/);
+  assert.equal(reg.bridge.list()[0].status.codex.recorded, false);
+  fs.appendFileSync(cx, message('developer', reverse.hookSpecificOutput.additionalContext));
+  assert.equal(reg.bridge.list()[0].status.codex.recorded, true);
+  assert.deepEqual(invoke(gravity), {});
+});
+
+
+test('paired browser panels serve earlier turns, refresh both sources, and revoke access on unlink', async t => {
+  const { reg, c, a, cx, ag, home } = setup(t);
+  const adapter = reg.getAdapter('antigravity')!;
+  const read = adapter.readSession.bind(adapter);
+  adapter.readSession = (...args) => ({ ...read(...args)!, workspacePath: home });
+  const [link] = reg.bridge.connect(c, a);
+  const server = new HistoryPanel(reg, home);
+  await server.start(0);
+  t.after(() => server.close());
+  const url = new URL(server.url(link.id));
+  const request = (headers: Record<string, string>) => fetch(url.origin + '/history', { headers });
+  const key = { 'X-Session-Link': url.hash.slice(1) };
+  assert.equal((await request({})).status, 403);
+  assert.equal((await request({ ...key, Origin: 'https://example.org' })).status, 403);
+  assert.equal((await request({ 'X-Session-Link': '0'.repeat(36) })).status, 410);
+  const first = await request(key);
+  assert.equal(first.status, 200);
+  const raw = await first.text();
+  assert.doesNotMatch(raw, /private/);
+  assert.match(raw, /必须兼容旧客户端/);
+  assert.match(raw, /登录已修好/);
+  const headers = { ...key, 'If-None-Match': first.headers.get('etag')! };
+  assert.equal((await request(headers)).status, 304);
+  fs.appendFileSync(cx, message('user', 'A'.repeat(17000) + '原文结尾'));
+  fs.appendFileSync(ag, row({ type: 'USER_INPUT', content: '【Session Hub · 来自 Codex · 同步批次 ABCDEFFF】自动引用' }) +
+    Array.from({length: 61}, (_, i) => row({ type: 'PLANNER_RESPONSE', step_index: i + 2, content: '后续回复' + i })).join(''));
+  const changed = await request(headers);
+  const payload = await changed.text();
+  assert.doesNotMatch(payload, /自动引用/);
+  assert.match(payload, /原文结尾/);
+  assert.match(payload, /后续回复60/);
+  assert.equal(JSON.parse(payload).rows.length, 66);
+  reg.bridge.disconnect(link.id);
+  assert.equal((await request(key)).status, 410);
+});

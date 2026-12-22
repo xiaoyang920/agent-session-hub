@@ -1,0 +1,21 @@
+appId: com.agentsessionhub.desktop
+productName: Agent Session Hub
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - "!dist-electron/tests/**/*"
+  - package.json
+mac:
+  category: public.app-category.developer-tools
+  target:
+    - dmg
+    - zip
+win:
+  target:
+    - nsis
+    - portable
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true

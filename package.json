@@ -1,0 +1,45 @@
+{
+  "name": "agent-session-hub",
+  "version": "0.1.0",
+  "description": "Universal cross-agent session hub — browse, search, convert via Canonical IR, and continue sessions across Codex, Antigravity, Claude Code, Gemini CLI, Cursor, and any MCP agent.",
+  "main": "dist-electron/src/main/index.js",
+  "bin": {
+    "agent-session-hub-mcp": "dist-electron/src/mcp/server.js"
+  },
+  "scripts": {
+    "dev": "concurrently -k \"npm run dev:vite\" \"npm run dev:electron\"",
+    "dev:vite": "vite",
+    "dev:electron": "tsc -p tsconfig.electron.json && electron .",
+    "build:renderer": "vite build",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "build": "npm run build:renderer && npm run build:electron",
+    "start": "npm run build && electron .",
+    "mcp": "npm run build:electron && node dist-electron/src/mcp/server.js",
+    "test": "npm run build:electron && node --test dist-electron/tests/*.test.js",
+    "pack:mac": "npm run build && electron-builder --mac --dir",
+    "dist:mac": "npm run build && electron-builder --mac",
+    "dist:win": "npm run build && electron-builder --win"
+  },
+  "dependencies": {
+    "fzstd": "^0.1.1",
+    "highlight.js": "^11.13.0",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "sql.js": "^1.17.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@types/sql.js": "^1.16.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.0",
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.3"
+  }
+}
