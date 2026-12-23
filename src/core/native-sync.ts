@@ -9,17 +9,20 @@ import { walkFiles, type PlatformPaths } from './paths';
 import { querySqliteReadOnly } from './sqlite-reader';
 import { readCatalog, ensureOffline } from './native-antigravity';
 import { agRecords, codexRecords, appendRecords, mirrorId, type Checkpoint } from './native-records';
-import { initialCursor, selectTurns, type Link, writePrivate } from './native-hook';
+import { initialCursor, selectTurns, type Link, writePrivate, type PendingContext } from './native-hook';
 
 const agents = ['codex', 'antigravity'] as const;
 const zeros = () => ({ codex: 0, antigravity: 0 });
 const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+class ChangingFiles extends Error {
+  constructor() { super('原生记录正在更新，等文件稳定后自动重新核对。'); }
+}
 const conflict = '配对、目录或原生记录已变化，等待重新核对。';
 interface State {
   binding: string;
   base: Record<ChatAgent, number>;
   prefix: Record<ChatAgent, Checkpoint>;
-  context: Partial<Record<ChatAgent, { id: string; turns: ReturnType<typeof selectTurns> }[]>>;
+  context: Partial<Record<ChatAgent, PendingContext>>;
   status: NativeSyncStatus;
 }
 function binding(link: Link) {
@@ -66,10 +69,20 @@ export class NativeSync {
     return path.join(this.paths.hubDataDir, 'bridge', link.id, 'native-sync.json');
   }
 
-  status(link: Link): NativeSyncStatus | undefined {
+  snapshot(link: Link): Pick<State, 'status' | 'context'> | undefined {
     if (!uuid.test(link.id) || !fs.existsSync(path.join(this.paths.hubDataDir, 'bridge', link.id, 'native-sync.json'))) return;
-    try { return JSON.parse(fs.readFileSync(this.stateFile(link), 'utf8')).status; }
-    catch { return { pending: zeros(), written: zeros(), error: '同步状态损坏，请关闭同步并检查历史。' }; }
+    try {
+      const state: State = JSON.parse(fs.readFileSync(this.stateFile(link), 'utf8'));
+      if (state.binding !== binding(link) || !state.status?.pending || !state.status.written || !state.context) throw Error(conflict);
+      if (!this.stable.get(link.id)?.scanned) state.status.checking = true;
+      return { status: state.status, context: state.context };
+    } catch {
+      return { context: {}, status: { pending: zeros(), written: zeros(), error: '同步状态不可用，请关闭同步并核对配对记录。' } };
+    }
+  }
+
+  status(link: Link) {
+    return this.snapshot(link)?.status;
   }
 
   private files(link: Link) {
@@ -132,7 +145,7 @@ export class NativeSync {
     const bytes = { codex: fs.readFileSync(files.codex), antigravity: this.readDatabase(files.antigravity) };
     const codex = codexRecords(link, bytes.codex, state?.prefix.codex);
     const antigravity = agRecords(SQL, link, bytes.antigravity, project, state?.prefix.antigravity);
-    if (this.files(link).key !== files.key) throw Error(conflict);
+    if (this.files(link).key !== files.key) throw new ChangingFiles();
     return { codex, antigravity, project, bytes };
   }
 
@@ -176,13 +189,14 @@ export class NativeSync {
     if (this.busy) return;
     this.busy = true;
     try {
+      let SQL: SqlJsStatic | undefined;
       for (const link of links) {
-        if (!this.status(link)) continue;
-        const file = this.stateFile(link);
-        const SQL = await initSqlJs();
-        if (!paired(link) || !fs.existsSync(file)) continue;
         try {
-          this.withLock(file, () => this.pollLink(SQL, link, file, paired));
+          if (!uuid.test(link.id) || !fs.existsSync(path.join(this.paths.hubDataDir, 'bridge', link.id, 'native-sync.json'))) continue;
+          const file = this.stateFile(link);
+          SQL ??= await initSqlJs();
+          if (!paired(link) || !fs.existsSync(file)) continue;
+          this.withLock(file, () => this.pollLink(SQL!, link, file, paired));
         } catch { this.stable.delete(link.id); }
       }
     } finally { this.busy = false; }
@@ -210,6 +224,8 @@ export class NativeSync {
       this.sync(SQL, link, state, current);
     } catch (e) {
       this.stable.delete(link.id);
+      // The last validated queue is still usable while a new turn is being saved.
+      if (e instanceof ChangingFiles) return;
       state.status.error = e instanceof Error && !('code' in e) && /[\u4e00-\u9fff]/.test(e.message)
         ? e.message : '无法确认原生记录或 App 状态，已暂停写入。';
     }
@@ -224,13 +240,15 @@ export class NativeSync {
       return;
     }
     if (last.done) return;
-    if (last.scanned && !state.status.error && agents.some(a => state.status.pending[a]) &&
-        agents.every(a => !state.status.pending[a] || !this.exited(a))) return;
+    if (last.scanned && !state.status.error && agents.every(a =>
+        !state.status.pending[a] || state.status.waiting?.[a] === 'turn' || !this.exited(a))) return;
     const pair = this.read(SQL, link, files, state);
     const dir = path.dirname(this.stateFile(link));
     last.scanned = true;
     const queue: Record<ChatAgent, ReturnType<typeof codexRecords>['turns']> = { codex: [], antigravity: [] };
     delete state.status.error;
+    const waiting: NonNullable<NativeSyncStatus['waiting']> = {};
+    state.status.waiting = waiting;
     for (const source of agents) {
       const target = source === 'codex' ? 'antigravity' : 'codex';
       const from = pair[source], to = pair[target];
@@ -243,12 +261,17 @@ export class NativeSync {
       if (pending.length) {
         state.context[target] = pending.slice(-12).map(t => ({ id: t.id, turns: selectTurns(t.lines) }));
       } else delete state.context[target];
+      if (pending.length) waiting[target] = to.idle ? 'check' : 'turn';
       state.status.pending[target] = pending.length;
       state.status.written[target] = all.length - pending.length;
     }
     last.done = !agents.some(a => state.status.pending[a]);
     for (const target of agents) {
-      if (!state.status.pending[target] || !pair[target].idle || !this.exited(target)) continue;
+      if (!state.status.pending[target] || !pair[target].idle) continue;
+      if (!this.exited(target)) {
+        waiting[target] = 'app';
+        continue;
+      }
       if (target === 'antigravity') this.checkDatabase(files.antigravity);
       const to = pair[target];
       const pending = queue[target];
@@ -261,8 +284,9 @@ export class NativeSync {
         if (!current()) throw Error(conflict);
         this.verifyThread(link);
         if (target === 'antigravity') this.checkDatabase(files.antigravity);
-        if (!before.equals(fs.readFileSync(files[target])) || !this.exited(target) ||
-            this.files(link).key !== files.key || !current()) throw Error(conflict);
+        if (!before.equals(fs.readFileSync(files[target])) || !current()) throw Error(conflict);
+        if (!this.exited(target)) throw Error('目标 App 刚刚启动，已取消本次写入并保留排队记录。');
+        if (this.files(link).key !== files.key) throw new ChangingFiles();
       };
       staged(path.join(dir, target + '.before-sync'), before, guard);
       staged(files[target], after, guard);
@@ -270,6 +294,7 @@ export class NativeSync {
       state.status.written[target] += pending.length;
       state.status.pending[target] = 0;
       delete state.context[target];
+      delete waiting[target];
       state.status.lastWrite = new Date().toISOString();
       this.stable.delete(link.id);
       // Re-read both endpoints before the next direction, including after a crash.

@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { launchInTerminal, setExternalUrlOpener } from '../core/launcher';
 import { openDesktop } from '../core/desktop-chat';
+import { AppDirect } from '../core/app-direct';
 import { HistoryPanel } from '../core/history-panel';
 import { NativeCopies } from '../core/native-copy';
 import { SessionHubRegistry } from '../core/registry';
@@ -71,6 +72,33 @@ function createWindow(): void {
   });
 }
 
+const direct = new AppDirect(registry.paths);
+
+async function openDirect(uid: string, linkId: string, agent: ChatAgent) {
+  const link = registry.bridge.directLink(uid, linkId, agent);
+  if (agent === 'codex') await shell.openExternal('codex://threads/' + link.codex.id);
+  else if (!openDesktop(agent)) throw Error('请手动打开 Antigravity。');
+}
+
+// Keep importing replies even when the user navigates away or closes the window.
+// Only a fresh send may wake Codex. A restored ticket is read-only.
+const monitoring = new Set<string>();
+function monitorDirect(uid: string, wakeId?: string) {
+  monitoring.add(uid);
+  if (!wakeId) return;
+  const until = Date.now() + 18000;
+  function wake() {
+    try {
+      const d = registry.chats.sync(uid, 0).direct;
+      if (!d || d.id !== wakeId || d.agent !== 'codex') return;
+      if (d.state === 'sending' && Date.now() < until) setTimeout(wake, 750);
+      if (d.state === 'queued')
+        void openDirect(uid, d.linkId, d.agent).catch(() => { /* manual open remains available */ });
+    } catch { /* keep waiting for the log */ }
+  }
+  setTimeout(wake, 1800);
+}
+
 function registerIpcHandlers(): void {
   const copies = new NativeCopies(registry);
   ipcMain.handle('hub:preview-native-copy', (_e, request) => copies.preview(request));
@@ -105,6 +133,8 @@ function registerIpcHandlers(): void {
     return registry.searchSessions(query, agent, workspace);
   });
 
+  ipcMain.handle('hub:follow-source', (_e, thread: string, uid: string, enabled: boolean) =>
+    registry.followSource(thread, uid, enabled));
   ipcMain.handle('hub:create-chat', async (_event, sourceUid?: string) => {
     const source = sourceUid ? registry.getSession(sourceUid) : undefined;
     if (sourceUid && !source) throw new Error('无法找到原会话。');
@@ -119,6 +149,22 @@ function registerIpcHandlers(): void {
   ipcMain.handle('hub:sync-chat', (_e, uid: string, offset: number) => registry.chats.sync(uid, offset));
   ipcMain.handle('hub:preview-chat', (_e, uid: string, agent: ChatAgent, text: string, desktop?: boolean) =>
     registry.chats.preview(uid, agent, text, desktop));
+  ipcMain.handle('hub:direct-status', () => direct.status());
+  ipcMain.handle('hub:direct-install', () => {
+    direct.install();
+    openDesktop('antigravity');
+  });
+  ipcMain.handle('hub:direct-open', (_e, uid: string, id: string, agent: ChatAgent) => openDirect(uid, id, agent));
+  ipcMain.handle('hub:direct-dismiss', (_e, uid: string, id: string) => registry.chats.dismissDirect(uid, id));
+  ipcMain.handle('hub:direct-send', (_e, uid: string, id: string, agent: ChatAgent, text: string, offset: number) => {
+    const link = registry.bridge.directLink(uid, id, agent);
+    const status = direct.status();
+    if (agent === 'antigravity' && !status.online) throw Error('请在 Antigravity 的 Automations 启用 Session Hub Direct。未发送。');
+    if (agent === 'codex' && !status.codex) throw Error('未找到支持 queue 的 Codex。未发送。');
+    const result = registry.chats.sendDirect(link, agent, text, offset, direct.dispatch);
+    monitorDirect(uid, result.direct?.id);
+    return result;
+  });
   ipcMain.handle('hub:desktop-chat', (_e, uid: string, agent: ChatAgent, text: string) => {
     const message = registry.chats.prepareDesktop(uid, agent, text);
     clipboard.writeText(message);
@@ -127,6 +173,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('hub:cancel-desktop-chat', (_e, uid: string) => registry.chats.cancelDesktop(uid));
   ipcMain.handle('hub:send-chat', (_e, uid: string, agent: ChatAgent, text: string, offset: number, reset?: boolean) =>
     registry.chats.send(uid, agent, text, offset, reset));
+  ipcMain.handle('hub:constraints', (_e, uid: string, text: string) => registry.chats.saveConstraints(uid, text));
   ipcMain.handle('hub:stop-chat', (_e, uid: string) => registry.chats.stop(uid));
 
   ipcMain.handle('hub:continue', (_evt, uid: string, options: HandoffOptions) => {
@@ -247,7 +294,22 @@ app.whenReady().then(async () => {
     }, 4000);
     app.once('before-quit', () => clearInterval(timer));
   }
+  try { registry.bridge.upgradeHooks(); }
+  catch { console.warn('本地钩子更新失败，请检查 Hub 数据目录的访问权限。'); }
   if (registry.bridge.list().length) await startPanel();
+  for (const link of registry.bridge.list()) {
+    try { if (registry.chats.activeDirect(link.thread)) monitorDirect(link.thread); }
+    catch { /* A damaged thread must not block startup. */ }
+  }
+  const watch = setInterval(() => {
+    for (const uid of monitoring) {
+      try {
+        registry.chats.sync(uid, 0);
+        if (!registry.chats.activeDirect(uid)) monitoring.delete(uid);
+      } catch { monitoring.delete(uid); }
+    }
+  }, 2000);
+  app.once('before-quit', () => clearInterval(watch));
   registerIpcHandlers();
   createWindow();
 

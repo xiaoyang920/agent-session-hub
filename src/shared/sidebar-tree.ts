@@ -28,7 +28,7 @@ function collectMemberUids(
   unified: CanonicalSessionSummary,
   appLinks: AppLinkStatus[]
 ): string[] {
-  const uids = new Set<string>();
+  const uids = new Set<string>(unified.shared?.followed);
   const shared = unified.shared;
   if (!shared) return [];
 

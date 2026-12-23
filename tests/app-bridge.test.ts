@@ -44,7 +44,7 @@ function setup(t: TestContext) {
   return { home, reg, cx, ag, cxConfig, agConfig, c, a, codex, gravity, invoke, read, unrelated, header };
 }
 
-test('installed App hooks work with Hub closed, exchange visible deltas and preserve unrelated hooks', t => {
+test('installed App hooks work with Hub closed, exchange silent deltas and preserve unrelated hooks', t => {
   const { home, reg, cx, ag, c, a, codex, gravity, invoke, read, cxConfig, agConfig, unrelated, header } = setup(t);
   const [pair] = reg.bridge.connect(c, a);
   assert.throws(() => reg.bridge.connect(c, a), /关联/);
@@ -123,30 +123,33 @@ test('a workspace change suspends both directions, even when settings later beco
   assert.deepEqual(invoke(codex), {});
 });
 
-test('visible receipts require native evidence and do not loop back as user requests', t => {
+test('silent receipts require native evidence and do not loop back as user requests', t => {
   const { reg, c, a, gravity, invoke, codex, ag, cx } = setup(t);
   const [pair] = reg.bridge.connect(c, a);
   assert.ok(pair.status.antigravity.pending);
   const full = path.join(path.dirname(ag), 'transcript_full.jsonl');
   fs.copyFileSync(ag, full);
   const result = invoke({ ...gravity, transcriptPath: full });
-  const notice = result.injectSteps[1].userMessage;
+  assert.equal(result.injectSteps.length, 1);
+  assert.deepEqual(Object.keys(result.injectSteps[0]), ['systemMessage']);
+  const notice = result.injectSteps[0].systemMessage.systemMessage;
   const first = reg.bridge.list()[0].status.antigravity;
   assert.equal(first.recorded, false);
   assert.equal(first.replied, false);
-  assert.equal(first.pending, undefined);
+  assert.equal(first.pending, 0);
   assert.match(first.batch!, /^[0-9A-F]{8}$/);
   assert.ok(notice.includes(first.batch!) && notice.includes('已完成界面'));
   assert.doesNotMatch(notice, /private/);
   fs.appendFileSync(ag, row({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: first.batch }));
   assert.equal(reg.bridge.list()[0].status.antigravity.recorded, false);
-  fs.appendFileSync(ag, row({ type: 'USER_INPUT', source: 'SYSTEM_SDK', content: '<USER_REQUEST>\n' + notice + '\n</USER_REQUEST>' }));
+  fs.appendFileSync(ag, row({ type: 'SYSTEM_MESSAGE', source: 'SYSTEM_SDK', content: notice }));
   assert.equal(reg.bridge.list()[0].status.antigravity.recorded, true);
   assert.equal(reg.bridge.list()[0].status.antigravity.replied, false);
   fs.appendFileSync(ag, row({ type: 'PLANNER_RESPONSE', content: '本次批次 ' + first.batch }));
   assert.ok(reg.bridge.list()[0].status.antigravity.replied);
   const reverse = invoke(codex);
-  assert.match(reverse.systemMessage, /来自 Antigravity/);
+  assert.equal(reverse.systemMessage, undefined);
+  assert.match(reverse.hookSpecificOutput.additionalContext, /来自 Antigravity/);
   assert.match(reverse.hookSpecificOutput.additionalContext, /本次批次/);
   assert.doesNotMatch(reverse.hookSpecificOutput.additionalContext, /已完成界面|自动同步的历史引用/);
   assert.equal(reg.bridge.list()[0].status.codex.recorded, false);
@@ -190,4 +193,42 @@ test('paired browser panels serve earlier turns, refresh both sources, and revok
   assert.equal(JSON.parse(payload).rows.length, 66);
   reg.bridge.disconnect(link.id);
   assert.equal((await request(key)).status, 410);
+});
+
+test('已配对脚本原地升级，预览不消费队列，中间工具回调不注入，同一批只交付一次', t => {
+  const { reg, home, c, a, gravity, invoke, cx, agConfig, cxConfig } = setup(t);
+  const [pair] = reg.bridge.connect(c, a);
+  const root = path.join(reg.paths.hubDataDir, 'bridge');
+  const files = [agConfig, cxConfig, path.join(root, pair.id, 'antigravity.json'), path.join(root, 'links.json')];
+  const before = files.map(f => fs.readFileSync(f));
+  fs.writeFileSync(path.join(root, 'native-hook.js'), '// previous build');
+  const updated = new SessionHubRegistry(home);
+  updated.bridge.upgradeHooks();
+  assert.deepEqual(files.map(f => fs.readFileSync(f)), before);
+  assert.equal(invoke(gravity).injectSteps.length, 1);
+  fs.appendFileSync(cx, message('user', '新增需求') + message('assistant', '新增答复'));
+  assert.deepEqual(invoke({ ...gravity, invocationNum: 2 }), {});
+  const pending = () => updated.bridge.list()[0].status.antigravity.pending;
+  assert.equal(pending(), 2);
+  assert.equal(pending(), 2);
+  const next = invoke(gravity);
+  assert.equal(next.injectSteps.length, 1);
+  assert.match(next.injectSteps[0].systemMessage.systemMessage, /新增答复/);
+  assert.doesNotMatch(JSON.stringify(next), /userMessage|必须兼容/);
+  assert.equal(pending(), 0);
+  assert.deepEqual(invoke(gravity), {});
+});
+
+test('复制前缀的日志分卷不回放旧问题，重复提问仍能作为新消息送达', t => {
+  const { reg, c, a, gravity, codex, invoke, cx } = setup(t);
+  reg.bridge.connect(c, a);
+  invoke(gravity);
+  const next = path.join(path.dirname(cx), 'rollover-cx.jsonl');
+  fs.copyFileSync(cx, next);
+  fs.appendFileSync(next, message('user', '必须兼容旧客户端'));
+  invoke({ ...codex, transcript_path: next });
+  const output = invoke(gravity).injectSteps[0].systemMessage.systemMessage;
+  assert.match(output, /必须兼容旧客户端/);
+  assert.doesNotMatch(output, /已完成界面/);
+  assert.deepEqual(invoke(gravity), {});
 });

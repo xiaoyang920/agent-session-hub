@@ -34,7 +34,7 @@ import {
 } from '../shared/sidebar-tree';
 import { MarkdownView } from './components/MarkdownView';
 import { SharedComposer, chatNames } from './components/SharedComposer';
-import { AppPairing, findPair, pairSummary } from './components/AppPairing';
+import { AppPairing, findPair, pairDetails, pairSummary } from './components/AppPairing';
 import { MessageItem } from './components/MessageItem';
 import { NativeCopy } from './components/NativeCopy';
 
@@ -62,6 +62,7 @@ export function App() {
   const [session, setSession] = useState<CanonicalSession | null>(null);
   const [creating, setCreating] = useState(false);
   const [chatError, setChatError] = useState('');
+  const [delivery, setDelivery] = useState<ChatUpdate['direct']>();
   const [running, setRunning] = useState<ChatUpdate['running']>();
   const [loadingSession, setLoadingSession] = useState(false);
 
@@ -144,6 +145,7 @@ export function App() {
     setPairOpen(false);
     setChatError('');
     setRunning(undefined);
+    setDelivery(undefined);
     setExtraInstruction('');
     setHandoffResult(null);
     setHandoffError(null);
@@ -207,11 +209,13 @@ export function App() {
 
   const updateChat = useCallback((update: ChatUpdate) => {
     const { messages, shared, uid } = update;
+    setDelivery(prev => prev?.id === update.direct?.id && prev?.state === update.direct?.state &&
+      prev?.issue === update.direct?.issue ? prev : update.direct);
     setRunning(prev => prev?.agent === update.running?.agent && prev?.preview === update.running?.preview && prev?.request === update.running?.request
-      && prev?.stopping === update.running?.stopping ? prev : update.running);
+      && prev?.tools === update.running?.tools && prev?.stopping === update.running?.stopping ? prev : update.running);
     setSession(prev => {
       if (!prev?.shared || prev.uid !== uid || prev.shared.count !== update.offset) return prev;
-      if (!messages.length && prev.shared.warning === shared.warning && prev.shared.selected === shared.selected) return prev;
+      if (!messages.length && prev.shared.warning === shared.warning && prev.shared.selected === shared.selected && prev.shared.constraints === shared.constraints) return prev;
       const active = prev.activeContext;
       const first = !prev.messageCount && messages.find(m => m.role === 'user');
       return { ...prev, shared, title: first ? first.text.slice(0, 90) : prev.title,
@@ -237,7 +241,7 @@ export function App() {
       const el = scrollRef.current;
       if (el) el.scrollTop = el.scrollHeight;
     }
-  }, [session?.messageCount, running, viewMode]);
+  }, [session?.messageCount, running, delivery, viewMode]);
 
   const sidebarNodes = useMemo(
     () => (overview ? buildSidebarNodes(overview.sessions, overview.appLinks) : []),
@@ -626,10 +630,10 @@ export function App() {
                   <button className="subtle-btn" onClick={() => setCopyOpen(true)} title="将文字问答合并为原生 App 中的独立会话">
                     <CopyPlus size={14}/>原生副本
                   </button>}
-                {(session.agent === 'codex' || session.agent === 'antigravity' || !!pair) &&
+                {(session.shared || session.agent === 'codex' || session.agent === 'antigravity' || !!pair) &&
                   <button className="subtle-btn pair-entry" onClick={() => setPairOpen(true)}
-                    title="配对 Codex 和 Antigravity 原生 App 的对话">
-                    <Plug size={14} />{pair ? pairSummary(pair) : 'App 互通'}
+                    title={pair ? pairDetails(pair) : "管理原生 App 互通及只读会话来源"}>
+                    <Plug size={14} />{pair ? pairSummary(pair) : session.shared ? '会话来源' : 'App 互通'}
                   </button>}
                 {!session.shared && <button className="subtle-btn shared-entry" disabled={creating}
                   onClick={() => pair ? setSelectedUid(pair.thread) : void createChat(session.uid)} title="保留当前对话，在这里切换 Codex 和 Antigravity">
@@ -692,14 +696,16 @@ export function App() {
                       <div className="chat-welcome">
                         <MessagesSquare size={24} />
                         <strong>在一个会话里切换 Agent</strong>
-                        <span>选择下方的 Agent 发送消息。切换后，下次发送会自动带上前文。</span>
+                        <span>配对已有会话后，即可在这里选择原生 App 发送消息。</span>
                         <span>工作目录 · {session.workspacePath}</span>
                       </div>
                     )}
+                    {session.shared && delivery && !delivery.observed &&
+                      <div className="turn-item user-turn"><div className="user-bubble">{delivery.request}</div></div>}
                     {session.shared && running && <>
-                      <div className="turn-item user-turn"><div className="user-bubble">{running.request}</div></div>
                       <div className="turn-item assistant-turn">
-                        <div className="agent-author">{chatNames[running.agent]} · {running.stopping ? '正在停止' : '处理中'}</div>
+                        <div className="agent-author">{chatNames[running.agent]} · {running.stopping ? '正在停止' : '处理中'}
+                          {!!running.tools && ' · ' + running.tools + ' 项工具记录'}</div>
                         <div className="chat-progress">{running.preview || '正在等待回复…'}</div>
                       </div>
                     </>}
@@ -717,13 +723,11 @@ export function App() {
 
             {/* Clean Bottom Handoff Dock (solid backing, never bleeds cut text underneath) */}
             {session.shared && <SharedComposer key={session.uid} session={session} available={overview?.chatAgents ?? []}
-              onUpdate={updateChat} monitorOnly={!!pair && !showLegacy} />}
-            {pair && !showLegacy ? <div className="paired-dock">
+              pair={pair?.thread === session.uid ? pair : undefined} onPair={() => setPairOpen(true)}
+              onUpdate={updateChat} />}
+            {!session.shared && pair && !showLegacy ? <div className="paired-dock">
               <button className="subtle-btn pair-entry" onClick={() => setPairOpen(true)}><Plug size={14} />查看互通状态</button>
-              <span>{pair.nativeSync ? (pair.nativeSync.error || pairSummary(pair) + ' · 目标 App 完全退出后写入') : pair.status.codex.error || pair.status.antigravity.error || (!pair.status.codex.seen
-                ? 'Codex 尚未触发，请在设置 → Hooks 中审核后发消息。'
-                : !pair.status.antigravity.seen ? 'Antigravity 尚未触发，请退出并重开后在原会话发消息。'
-                  : '两端钩子已运行。打开互通状态可核对每批摘录。')}</span>
+              <span aria-live="polite">{pairDetails(pair)}</span>
               <button className="subtle-btn" onClick={() => setShowLegacy(true)}>其他发送方式</button>
             </div> : !session.shared && (
             <div className="composer-dock">

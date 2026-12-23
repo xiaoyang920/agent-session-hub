@@ -62,14 +62,34 @@ export interface HandoffResult {
   launched: boolean;
 }
 
+export interface DirectStatus {
+  installed: boolean;
+  online: boolean;
+  codex: boolean;
+}
+
+export interface AppDelivery {
+  id: string;
+  linkId: string;
+  target: string;
+  agent: ChatAgent;
+  created: number;
+  request: string;
+  prompt: string;
+  state: 'sending' | 'queued' | 'seen' | 'unknown';
+  issue?: string;
+  observed?: boolean;
+}
+
 export interface ChatUpdate {
+  direct?: AppDelivery;
   desktop?: ChatAgent;
   uid: string;
   shared: SharedChat;
   offset: number;
   messages: CanonicalMessage[];
-  running?: { agent: ChatAgent; request: string; preview: string; stopping?: boolean };
-  failure?: { request: string; error: string };
+  running?: { agent: ChatAgent; request: string; preview: string; tools?: number; stopping?: boolean };
+  failure?: { request: string; error: string; runId?: string };
 }
 
 export interface PanelMessage {
@@ -98,6 +118,8 @@ export interface AppLink {
 export interface NativeSyncStatus {
   pending: Record<ChatAgent, number>;
   written: Record<ChatAgent, number>;
+  waiting?: Partial<Record<ChatAgent, 'app' | 'turn' | 'check'>>;
+  checking?: boolean;
   lastWrite?: string;
   error?: string;
 }
@@ -158,12 +180,19 @@ export interface SessionHubApi {
   listAppLinks: () => Promise<AppLinkStatus[]>;
   linkApps: (codex: string, antigravity: string, thread?: string) => Promise<AppLinkStatus[]>;
   unlinkApps: (id: string) => Promise<AppLinkStatus[]>;
+  followSource: (thread: string, uid: string, enabled: boolean) => Promise<void>;
   createChat: (sourceUid?: string) => Promise<CanonicalSessionSummary | null>;
   syncChat: (uid: string, offset: number) => Promise<ChatUpdate>;
+  directStatus: () => Promise<DirectStatus>;
+  installDirect: () => Promise<void>;
+  sendDirect: (uid: string, linkId: string, agent: ChatAgent, request: string, offset: number) => Promise<ChatUpdate>;
+  dismissDirect: (uid: string, id: string) => Promise<void>;
+  openDirect: (uid: string, linkId: string, agent: ChatAgent) => Promise<void>;
   openDesktopChat: (uid: string, agent: ChatAgent, text: string) => Promise<boolean>;
   cancelDesktopChat: (uid: string) => Promise<void>;
   previewChat: (uid: string, agent: ChatAgent, text: string, desktop?: boolean) => Promise<string>;
   sendChat: (uid: string, agent: ChatAgent, request: string, offset: number, reset?: boolean) => Promise<ChatUpdate>;
+  saveConstraints: (uid: string, text: string) => Promise<void>;
   stopChat: (uid: string) => Promise<void>;
   getOverview: (forceRefresh?: boolean) => Promise<HubOverview>;
   getSession: (uid: string) => Promise<CanonicalSession | null>;

@@ -119,6 +119,7 @@ export class GeminiCliAdapter implements AgentAdapter {
 
     for (let i = 0; i < rawMsgs.length; i++) {
       const m = rawMsgs[i] as Record<string, unknown>;
+      if (!m || !['user', 'gemini', 'assistant', 'model'].includes(String(m.type ?? m.role))) continue;
       const role = m.type === 'user' || m.role === 'user' ? 'user' : 'assistant';
       const blocks = Array.isArray(m.content) ? m.content : [];
       const text = typeof m.content === 'string' ? m.content.trim() :
@@ -155,7 +156,19 @@ export class GeminiCliAdapter implements AgentAdapter {
 
     if (messages.length === 0) return null;
 
+    let workspacePath = [obj.workspacePath, obj.cwd].find((value): value is string =>
+      typeof value === 'string' && path.isAbsolute(value));
+    if (!workspacePath) {
+      const marker = path.resolve(path.dirname(filePath), '..', '.project_root');
+      try {
+        if (fs.lstatSync(marker).isFile() && fs.statSync(marker).size <= 4096) {
+          const workspace = fs.readFileSync(marker, 'utf8').trim();
+          if (path.isAbsolute(workspace)) workspacePath = workspace;
+        }
+      } catch { /* A missing project marker leaves the workspace unknown. */ }
+    }
     const summary: CanonicalSessionSummary = {
+      workspacePath,
       uid: `gemini-cli:${nativeId}`,
       agent: 'gemini-cli',
       nativeId,

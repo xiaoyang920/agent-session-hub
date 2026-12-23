@@ -72,6 +72,7 @@ test('双向补写原会话，运行时只传静默上下文，保留两端新�
   const beforeCX = fs.readFileSync(cx), beforeAG = fs.readFileSync(ag);
   await poll();
   assert.deepEqual(sync.status(link)?.pending, { codex: 1, antigravity: 1 });
+  assert.deepEqual(sync.status(link)?.waiting, { codex: 'app', antigravity: 'app' });
   assert.deepEqual(fs.readFileSync(cx), beforeCX);
   assert.deepEqual(fs.readFileSync(ag), beforeAG);
   const output = hook('antigravity');
@@ -199,4 +200,52 @@ test('从活动 Antigravity 的 WAL 副本读取已提交记录，不修改其�
   assert.deepEqual(fs.readFileSync(ag + '-wal'), wal);
   sqlite.stdin.end();
   await new Promise(resolve => sqlite.on('exit', resolve));
+});
+
+test('复核期间来源继续保存，暂缓写入并保留已核对内容，稳定后自行追平', async t => {
+  const { sync, poll, link, cx, add, records, paths, hook, dir } = await fixture(t);
+  await sync.enable(link, yes);
+  add('codex', 'FIRST');
+  await poll();
+  const result = hook('antigravity');
+  const cursor = JSON.parse(fs.readFileSync(path.join(dir, 'antigravity.json'), 'utf8'));
+  assert.equal(cursor.count, 2);
+  assert.ok(cursor.injected && cursor.batch && JSON.stringify(result).includes(cursor.batch));
+  let changing = true;
+  const duringSave = new NativeSync(paths, agent => {
+    if (changing && agent === 'antigravity') {
+      changing = false;
+      add('codex', 'SECOND');
+    }
+    return true;
+  });
+  await poll(duringSave);
+  assert.equal(duringSave.status(link)?.error, undefined);
+  assert.ok(duringSave.status(link)?.checking);
+  assert.equal(duringSave.status(link)?.pending.antigravity, 1);
+  assert.deepEqual(hook('antigravity'), {});
+  assert.equal(records('antigravity').mirrors.size, 0);
+  await poll(duringSave, 4);
+  assert.equal(duringSave.status(link)?.pending.antigravity, 0);
+  assert.equal(duringSave.status(link)?.written.antigravity, 2);
+  assert.equal(records('antigravity').mirrors.size, 2);
+  assert.equal(records('codex').turns.length, 3);
+  assert.ok(fs.existsSync(cx));
+});
+
+test('接收端还有未完成的回答时不补写，状态说明等待原因', async t => {
+  const { sync, poll, link, cx, add, closed } = await fixture(t);
+  await sync.enable(link, yes);
+  add('antigravity', 'NEW');
+  add('codex', 'unfinished');
+  const full = fs.readFileSync(cx, 'utf8');
+  fs.writeFileSync(cx, full.trimEnd().split('\n').slice(0,-1).join('\n') + '\n');
+  closed.codex = true;
+  await poll();
+  assert.equal(sync.status(link)?.waiting?.codex, 'turn');
+  assert.equal(sync.status(link)?.pending.codex, 1);
+  assert.equal(sync.status(link)?.written.codex, 0);
+  fs.writeFileSync(cx, full);
+  await poll();
+  assert.equal(sync.status(link)?.written.codex, 1);
 });

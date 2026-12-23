@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Copy, FileText } from 'lucide-react';
-import type { CanonicalMessage } from '../../shared/ir';
+import { runLabels, type CanonicalMessage } from '../../shared/ir';
 import { MarkdownView } from './MarkdownView';
 
 interface MessageItemProps {
@@ -50,11 +50,21 @@ export const MessageItem = React.memo(function MessageItem({ msg, onLinkClick }:
 
   return (
     <div className="turn-item assistant-turn">
+      {msg.run && <div className={'run-record ' + msg.run.status}>
+        <div>
+          <span>{runLabels[msg.run.status]}</span>
+          {msg.run.trace && <button className="msg-copy-btn" onClick={() => onLinkClick(msg.run!.trace!)}>
+            <FileText size={12} />查看执行记录
+          </button>}
+        </div>
+        {msg.run.error && <div className="run-error">{msg.run.error}</div>}
+        {msg.run.lastTest && <div>{msg.run.lastTest}</div>}
+      </div>}
       {hasTools && (
         <>
           <button className="tool-disclosure" onClick={() => setToolsOpen((v) => !v)}>
             {toolsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            <span>已执行 {msg.toolCalls!.length} 项操作</span>
+            <span>{msg.toolCalls!.length} 项工具记录</span>
           </button>
           {toolsOpen && (
             <div className="tool-expanded-list">

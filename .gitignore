@@ -4,3 +4,6 @@ dist-electron/
 release/
 .DS_Store
 *.log
+.idea/
+.env
+.env.*

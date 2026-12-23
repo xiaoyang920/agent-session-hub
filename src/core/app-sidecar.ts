@@ -1,0 +1,69 @@
+// Installed as a standalone Node entry point. Only Antigravity supplies agentapi.
+// The inbox contains one-use identifiers, never executable commands or prompts.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import type { Link } from './native-hook';
+import type { AppDelivery } from '../shared/types';
+
+export const component = 'agent-session-hub-direct';
+export const ttl = 12000;
+export const validId = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+
+export function readDelivery(hub: string, linkId: string, nonce: string) {
+  if (!validId.test(linkId) || !validId.test(nonce)) throw Error('无效的投递编号');
+  const read = (name: string) => JSON.parse(fs.readFileSync(path.join(hub, name), 'utf8'));
+  const links: Link[] = read('bridge/links.json');
+  const link = links.find(l => l.id === linkId);
+  if (!link || !link.thread.startsWith('shared:') || !validId.test(link.thread.slice(7))) throw Error('未配对');
+  const t = read('threads/' + link.thread.slice(7) + '/thread.json');
+  const d: AppDelivery = t.direct;
+  const age = Date.now() - d?.created;
+  if (!d || d.id !== nonce || d.linkId !== linkId || d.agent !== 'antigravity' ||
+      d.target !== link.antigravity.id || !validId.test(d.target) || d.state !== 'sending' ||
+      !Number.isFinite(age) || age < 0 || age > ttl || t.summary.uid !== link.thread ||
+      fs.realpathSync(t.summary.workspacePath) !== link.workspace ||
+      typeof d.prompt !== 'string' || !d.prompt.trim() || d.prompt.includes('\0') ||
+      Buffer.byteLength(d.prompt) > 96000) throw Error('会话或投递已变化');
+  return d;
+}
+
+export function startSidecar(home: string) {
+  const hub = path.join(home, '.agent-session-hub');
+  const inbox = path.join(hub, 'bridge', 'direct');
+  fs.mkdirSync(inbox, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(inbox).isDirectory()) throw Error('直连目录异常');
+  const heartbeat = () => fs.writeFileSync(path.join(inbox, 'online'), String(process.pid), { mode: 0o600 });
+  function poll() {
+    for (const name of fs.readdirSync(inbox)) {
+      if (!name.endsWith('.request') || !validId.test(name.slice(0, -8))) continue;
+      const id = name.slice(0, -8);
+      const base = path.join(inbox, id);
+      try { fs.renameSync(base + '.request', base + '.claimed'); }
+      catch { continue; } // A timeout or another instance has already claimed it.
+      function finish(status: string) {
+        try {
+          fs.writeFileSync(base + '.result', status, { mode: 0o600, flag: 'wx' });
+          setTimeout(() => fs.rmSync(base + '.result', { force: true }), 60000).unref();
+        } catch { /* Hub will show unknown delivery, never resend. */ }
+      }
+      try {
+        const linkId = fs.readFileSync(base + '.claimed', 'utf8');
+        const d = readDelivery(hub, linkId, id);
+        execFile('agentapi', ['send-message', '--as-user', d.target, d.prompt],
+          { timeout: 15000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+            if (err) return finish('unknown');
+            try { finish(JSON.parse(stdout).error ? 'unknown' : 'accepted'); }
+            catch { finish('unknown'); }
+          });
+      } catch { finish('rejected'); }
+      finally { fs.rmSync(base + '.claimed', { force: true }); }
+    }
+  }
+  heartbeat();
+  setInterval(heartbeat, 3000);
+  setInterval(poll, 500);
+}
+
+if (require.main === module) startSidecar(os.homedir());

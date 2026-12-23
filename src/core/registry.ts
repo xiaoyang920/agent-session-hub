@@ -50,6 +50,17 @@ export class SessionHubRegistry {
     return this.bridge.connect(resolve(codex, 'codex'), resolve(antigravity, 'antigravity'), thread);
   }
 
+  followSource(thread: string, uid: string, enabled: boolean) {
+    if (typeof enabled !== 'boolean' || typeof uid !== 'string' || !/^(claude-code|gemini-cli):/.test(uid))
+      throw Error('请选择 Claude Code 或 Gemini CLI 的原始会话。');
+    if (!enabled) return this.chats.unfollow(thread, uid);
+    const cached = this.cachedSessions.find(s => s.uid === uid && !s.shared);
+    const session = cached && this.getSession(uid);
+    if (!session || session.uid !== uid || session.sourceFilePath !== cached?.sourceFilePath ||
+        cached.workspacePath !== session.workspacePath) throw Error('会话已变动，请刷新列表。');
+    this.chats.follow(thread, session);
+  }
+
   register(adapter: AgentAdapter): void {
     this.adapters.set(adapter.descriptor.id, adapter);
   }
@@ -93,7 +104,8 @@ export class SessionHubRegistry {
     const counts = new Map<AgentId, number>();
     const workspaceSet = new Set<string>();
     for (const s of this.cachedSessions) {
-      const participants = new Set([s.agent, ...Object.keys(s.shared?.bindings ?? {}) as AgentId[]]);
+      const participants = new Set([s.agent, ...Object.keys(s.shared?.bindings ?? {}) as AgentId[],
+        ...(s.shared?.followed ?? []).map(uid => uid.split(':')[0] as AgentId)]);
       for (const agent of participants) counts.set(agent, (counts.get(agent) || 0) + 1);
       if (s.workspacePath) workspaceSet.add(s.workspacePath);
     }
@@ -128,7 +140,7 @@ export class SessionHubRegistry {
     }
     const q = query.trim().toLowerCase();
     return this.cachedSessions.filter((s) => {
-      if (agent && agent !== 'all' && s.agent !== agent && !(s.shared && agent in s.shared.bindings)) return false;
+      if (agent && agent !== 'all' && s.agent !== agent && !(s.shared && (agent in s.shared.bindings || s.shared.followed?.some(uid => uid.startsWith(agent + ':'))))) return false;
       if (workspace && workspace !== 'all' && s.workspacePath !== workspace) return false;
       if (!q) return true;
       return (

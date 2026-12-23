@@ -5,7 +5,8 @@ import type { CanonicalSession, ChatAgent } from '../shared/ir';
 import type { AppLinkStatus } from '../shared/types';
 import { findExecutable, type PlatformPaths } from './paths';
 import { shellQuotePosix, shellQuoteWinCmd } from './launcher';
-import { initialCursor, selectTurns, writePrivate, type Cursor, type Link } from './native-hook';
+import { hookTurns, initialCursor, selectTurns, writePrivate, type Cursor, type Link } from './native-hook';
+import { validId } from './app-sidecar';
 import { NativeSync } from './native-sync';
 import type { SharedChats } from './shared-chats';
 
@@ -69,25 +70,62 @@ export class AppBridge {
     return JSON.parse(readOptional(this.index) ?? '[]');
   }
 
+  directLink(thread: string, id: string, agent: ChatAgent) {
+    if (agent !== 'codex' && agent !== 'antigravity') throw Error('无效的目标 App。');
+    const link = this.links().find(l => l.thread === thread && l.id === id);
+    if (!link || !validId.test(id) || !validId.test(link[agent].id)) throw Error('配对已变化，请重新选择原生会话。');
+    return link;
+  }
+
   linkForPanel(id: string) {
     return this.links().find(link => link.id === id);
+  }
+
+  // Only cache counts, never copies of message text.
+  private previews = new Map<string, { key: string; count: number }>();
+
+  private pending(link: Link, agent: ChatAgent, cursor: Cursor) {
+    const source = agent === 'codex' ? 'antigravity' : 'codex';
+    const peer: Cursor = JSON.parse(fs.readFileSync(path.join(this.root, link.id, source + '.json'), 'utf8'));
+    if (cursor.moved || peer.moved) return;
+    const file = peer.ownLog ?? link[source].file;
+    const stat = fs.statSync(file);
+    const key = JSON.stringify([file, stat.size, stat.ctimeMs, cursor.file, cursor.offset, cursor.anchor, cursor.seed?.length]);
+    const id = link.id + agent;
+    const last = this.previews.get(id);
+    if (last?.key === key) return last.count;
+    const count = hookTurns(source, file, { ...cursor }).length;
+    this.previews.set(id, { key, count });
+    return count;
   }
 
   list(): AppLinkStatus[] {
     return this.links().map(link => {
       const { id, workspace, thread, codex, antigravity } = link;
+      const native = this.native.snapshot(link);
       const status = (agent: ChatAgent) => {
         try {
-          const { seen, injected, error, seed, batch, count, ownLog }: Cursor =
-            JSON.parse(fs.readFileSync(path.join(this.root, id, agent + '.json'), 'utf8'));
+          const cursor: Cursor = JSON.parse(fs.readFileSync(path.join(this.root, id, agent + '.json'), 'utf8'));
+          const { seen, injected, error, batch, count, ownLog } = cursor;
+          const source = agent === 'codex' ? 'antigravity' : 'codex';
+          let pending: number | undefined;
+          try {
+            pending = native ? hookTurns(source, link[source].file, cursor, native.context[agent] ?? []).length
+              : this.pending(link, agent, cursor);
+          } catch { /* A moving log is not proof of an empty queue. */ }
           const log = agent === 'codex' ? ownLog ?? codex.file : antigravity.file;
-          return { seen, injected, error, batch, count, pending: seed?.length, ...receipt(agent, log, batch) };
+          return { seen, injected, error, batch, count, pending, ...receipt(agent, log, batch) };
         } catch { return { error: '本地同步状态不可读，请重新配对' }; }
       };
-      return { id, workspace, thread, nativeSync: this.native.status(link), codex: { id: codex.id, title: codex.title },
+      return { id, workspace, thread, nativeSync: native?.status, codex: { id: codex.id, title: codex.title },
         antigravity: { id: antigravity.id, title: antigravity.title },
         status: { codex: status('codex'), antigravity: status('antigravity') } };
     });
+  }
+
+  // Existing pairings keep the same command, permissions, cursors and queue.
+  upgradeHooks() {
+    if (this.links().length && readOptional(path.join(this.root, 'command.txt'))) this.installScripts();
   }
 
   private installScripts() {
@@ -192,7 +230,7 @@ export class AppBridge {
     const endpoint = (s: CanonicalSession) => ({ id: s.nativeId, title: s.title, file: s.sourceFilePath });
     const seed = (source: CanonicalSession, dest: ChatAgent) => {
       const selected = selectTurns(source.messages.filter(m =>
-        source.agent === 'codex' || !m.toolCalls?.length));
+        !m.mirrored && (source.agent === 'codex' || !m.toolCalls?.length)));
       const offset = source.metadata.latestLogBytes;
       if (typeof offset !== 'number' || !offset || fs.statSync(source.sourceFilePath).size !== offset) {
         throw Error('会话正在更新，请等当前回复结束后再配对。');
@@ -223,6 +261,8 @@ export class AppBridge {
     const remove = () => writePrivate(this.index, pretty(links.filter(l => l.id !== id)));
     // Revocation must work even if the user has since edited hooks.json.
     remove();
+    this.previews.delete(id + 'codex');
+    this.previews.delete(id + 'antigravity');
     this.chats.unlinkApps(link.thread, id);
     for (const name of ['codex.json', 'antigravity.json', 'native-sync.json']) {
       fs.rmSync(path.join(this.root, id, name), { force: true });

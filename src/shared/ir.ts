@@ -15,8 +15,30 @@ export type AgentId =
 
 export type ChatAgent = 'codex' | 'antigravity';
 
+export type RunStatus = 'completed' | 'stopped' | 'failed' | 'interrupted';
+export interface RunFacts {
+  id: string;
+  agent: ChatAgent;
+  status: RunStatus;
+  error?: string;
+  trace?: string;
+  tools: number;
+  writes: string[];
+  git?: string[];
+  lastTest?: string;
+}
+
+export const runLabels: Record<RunStatus, string> = {
+  completed: '已完成', stopped: '已停止', failed: '执行失败', interrupted: '意外中断',
+};
+
 export interface SharedChat {
+  constraints?: string;
+  lastRun?: RunFacts;
+  lastTest?: string;
   sourceUid?: string;
+  /** Additional native logs explicitly followed in the Hub timeline. */
+  followed?: string[];
   selected: ChatAgent;
   bindings: Partial<Record<ChatAgent, { nativeId: string; through: number }>>;
   baseCount: number;
@@ -56,6 +78,7 @@ export interface CanonicalMessage {
   authorAgent?: AgentId;
   nativeOrigin?: string;
   mirrored?: boolean;
+  run?: RunFacts;
   /** Primary visible text content */
   text: string;
   /** Optional model name used for this turn */
@@ -183,4 +206,9 @@ export function summarizeToolArgs(name: string, args?: Record<string, unknown>):
   }
   const keys = Object.keys(args).slice(0, 3);
   return keys.length ? `${name}(${keys.join(', ')})` : name;
+}
+
+// Native Apps already have history and paired hooks. Only include explicit user rules.
+export function directPrompt(request: string, constraints?: string) {
+  return (constraints ? '固定约束\n' + constraints + '\n\n本轮请求\n' : '') + request.trim();
 }

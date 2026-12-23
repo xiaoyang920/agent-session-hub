@@ -11,27 +11,38 @@ export function findPair(links: AppLinkStatus[], session: CanonicalSession) {
 }
 
 export function pairSummary(pair: AppLinkStatus) {
-  if (pair.nativeSync) {
-    const { pending, error } = pair.nativeSync;
-    const n = pending.codex + pending.antigravity;
-    return error ? '写入暂停' : n ? n + ' 轮待写入' : '原会话同步已开启';
+  const { nativeSync: native, status } = pair;
+  if (native?.error) return '写入暂停';
+  if (status.codex.error || status.antigravity.error) return '钩子异常';
+  if (native) {
+    const n = native.pending.codex + native.pending.antigravity;
+    return n ? n + ' 轮待写入' : native.checking ? '正在核对' : '原生队列为空';
   }
-  const { codex, antigravity } = pair.status;
-  if (codex.error || antigravity.error) return '同步异常';
-  if (!codex.seen && !antigravity.seen) return '双向待触发';
-  if (!codex.seen) return 'Codex 待触发';
-  if (!antigravity.seen) return 'Antigravity 待触发';
-  if (agents.every(a => pair.status[a].replied)) return '双方均已回传编号';
-  return '两端已触发';
+  const n = (status.codex.pending ?? 0) + (status.antigravity.pending ?? 0);
+  if (n) return n + ' 条待传入';
+  if (agents.some(a => status[a].pending === undefined)) return '待核对';
+  if (!status.codex.seen || !status.antigravity.seen) return '钩子待触发';
+  return '静默接力';
+}
+
+export function pairDetails(pair: AppLinkStatus) {
+  const native = pair.nativeSync;
+  const error = native?.error || pair.status.codex.error || pair.status.antigravity.error;
+  if (error) return error;
+  const counts = agents.map(a => {
+    const count = native ? native.pending[a] : pair.status[a].pending;
+    return chatNames[a] + ' ' + (count === undefined ? '待核对' : count + (native ? ' 轮' : ' 条'));
+  });
+  return (native ? '待写入 · ' : '待传入 · ') + counts.join('  /  ') + (native?.checking ? ' · 正在核对' : '');
 }
 
 function describe(state: AppLinkStatus['status'][ChatAgent], agent: ChatAgent) {
   if (state.error) return state.error;
-  if (!state.seen) return '尚未触发' + (state.pending ? ' · 首批 ' + state.pending + ' 条摘录待发送' : '') +
-    (agent === 'codex' ? ' · 请在设置 → Hooks 审核后发送消息' : ' · 请彻底退出并重开 Antigravity 后发送消息');
-  if (!state.injected) return '钩子已触发，暂无新增内容';
-  const result = state.replied ? '模型已回复该编号' : state.recorded ? '已在原生记录中找到该批次' : '脚本已输出，接收待验证';
-  return [result, state.batch, state.count && state.count + ' 条', new Date(state.injected).toLocaleString()].filter(Boolean).join(' · ');
+  const pending = state.pending === undefined ? '待核对' : '待传入 ' + state.pending + ' 条摘录';
+  if (!state.seen) return pending + (agent === 'codex' ? ' · 等待在设置 → Hooks 授权后首次提问' : ' · 等待首次提问');
+  if (!state.injected) return pending + ' · 钩子已运行，暂无输出记录';
+  const result = state.replied ? '回复包含批次号' : state.recorded ? '日志已记录' : '钩子已输出，接收待核实';
+  return [pending, result, state.batch, state.count && state.count + ' 条', new Date(state.injected).toLocaleString()].filter(Boolean).join(' · ');
 }
 
 interface Props {
@@ -56,6 +67,28 @@ export function AppPairing({ session, overview, refresh, openThread, close }: Pr
   const pair = findPair(links, session);
   const workspace = session.workspacePath;
   const native = pair?.nativeSync;
+  const [extra, setExtra] = useState('');
+  const thread = pair?.thread ?? (session.shared ? session.uid : undefined);
+  const followed = overview.sessions.find(s => s.uid === thread)?.shared?.followed ?? [];
+  const choices = overview.sessions.filter(s => !s.shared && workspace && s.workspacePath === workspace &&
+    (s.agent === 'claude-code' || s.agent === 'gemini-cli') && s.userMessageCount > 0 &&
+    !overview.sessions.some(item => item.shared?.sourceUid === s.uid || item.shared?.followed?.includes(s.uid)));
+  const label = (uid: string) => {
+    const s = overview.sessions.find(item => item.uid === uid);
+    return (uid.startsWith('claude-code:') ? 'Claude Code' : 'Gemini CLI') + ' · ' +
+      (s ? s.title.slice(0, 45) : '记录暂不可读') + ' · ' + uid.slice(-6);
+  };
+  async function follow(uid: string, enabled: boolean) {
+    if (!thread) return;
+    setBusy(true);
+    setError('');
+    try {
+      await window.sessionHub.followSource(thread, uid, enabled);
+      setExtra('');
+      await refresh();
+    } catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
+  }
   const [confirm, setConfirm] = useState(false);
   async function toggleNative() {
     if (!pair) return;
@@ -108,7 +141,20 @@ export function AppPairing({ session, overview, refresh, openThread, close }: Pr
         <button className="subtle-btn" aria-label="关闭" disabled={busy} onClick={close}><X size={14} /></button>
       </header>
       <p className="pair-path">{workspace || '当前会话缺少项目目录，请先在原生 App 打开项目。'}</p>
-      {!native && <p>在目标 App 的原对话里发消息时，钩子会传入另一端的近期进度。首次智能摘录，后续传入新增内容。两端侧栏可逐条查看合并记录。</p>}
+      {thread && <details className="mirror-link source-manager" open={!!session.shared && !pair}>
+        <summary>更多会话来源 · 只读 {followed.length}</summary>
+        <p>关联同项目的 Claude Code 或 Gemini CLI。首次汇入最近 12 条文字，打开统一会话时跟进新增内容。移除后保留已汇入的记录。</p>
+        <p>仅在 Hub 合并，不向原生 App 推送。使用 Hub 发送或导出时，内容可随历史一同传出。</p>
+        {followed.map(uid => <div key={uid}><span>{label(uid)}</span>
+          <button className="subtle-btn" disabled={busy} onClick={() => void follow(uid, false)}>移除</button></div>)}
+        <div className="pair-end"><select aria-label="添加只读来源" value={extra} disabled={busy}
+          onChange={e => setExtra(e.target.value)}>
+          <option value="">{choices.length ? '选择会话' : '暂无可关联的同项目会话'}</option>
+          {choices.map(s => <option key={s.uid} value={s.uid}>{label(s.uid)}</option>)}
+        </select>
+        <button className="subtle-btn" disabled={busy || !extra} onClick={() => void follow(extra, true)}>添加</button></div>
+      </details>}
+      {!native && <p>在原生 App 提问时，钩子静默传入对端的近期摘录。不会代发用户消息或单独请求模型。</p>}
       {agents.map(agent => {
         const options = overview.sessions.filter(s => !s.shared && s.agent === agent && workspace &&
           s.workspacePath === workspace && s.userMessageCount > 0 && !links.some(l => l[agent].id === s.nativeId));
@@ -117,10 +163,14 @@ export function AppPairing({ session, overview, refresh, openThread, close }: Pr
           <strong><span className={'dot ' + agent} />{pair && (agent === 'codex' ? 'Antigravity → ' : 'Codex → ')}{chatNames[agent]}</strong>
           {pair && state ? <>
             <div>{pair[agent].title} · {pair[agent].id.slice(-8)}</div>
-            {native ? <small>已写入 {native.written[agent]} 轮 · 待写入 {native.pending[agent]} 轮
-              {native.pending[agent] > 0 && ' · 等待目标 App 完全退出'}
-              {state.error && ' · 钩子异常 ' + state.error}</small>
-              : <small className={state.error || !state.seen ? 'handoff-error' : ''}>{describe(state, agent)}</small>}
+            <small className={state.error ? 'handoff-error' : ''}>{describe(state, agent)}</small>
+            {native && <div className="sync-progress">
+              <span>已写入 <b>{native.written[agent]}</b> 轮</span>
+              <span>待写入 <b>{native.pending[agent]}</b> 轮</span>
+              <span>{native.error ? '暂停写入' : native.checking ? '正在核对' : !native.pending[agent] ? '队列为空'
+                : native.waiting?.[agent] === 'turn' ? '等待当前问答结束'
+                : native.waiting?.[agent] === 'app' ? '等待 ' + chatNames[agent] + ' 退出' : '等待安全检查'}</span>
+            </div>}
           </> : <select aria-label={chatNames[agent] + ' 原生会话'} disabled={busy || source.startsWith(agent + ':')}
               value={selected[agent]} onChange={e => setSelected({ ...selected, [agent]: e.target.value })}>
               <option value="">{options.length ? '选择同项目的对话' : '未找到可配对的对话'}</option>
@@ -132,10 +182,10 @@ export function AppPairing({ session, overview, refresh, openThread, close }: Pr
       })}
       {pair && overview.platform === 'darwin' && <div className="mirror-link">
         <strong>原会话增量同步 · 实验功能</strong>
-        <p>保持 Hub 运行。仅同步开启后完成的文字问答。目标 App 运行时，钩子可静默传入待写入的近期内容。完全退出目标 App（⌘Q）后，Hub 会备份并追加到原会话。等显示已写入再重开。</p>
+        <p>保持 Hub 运行。仅同步开启后完成的文字问答。目标 App 运行时，钩子可静默传入待写入的近期内容。完全退出目标 App（⌘Q）后，Hub 会备份并追加到原会话。已写入仅表示本地文件已更新。</p>
         {native ? <>
           {native.error && <p className="handoff-error" role="alert">{native.error}</p>}
-          <p>{native.lastWrite && '最近写入 ' + new Date(native.lastWrite).toLocaleString() + '。'}关闭会取消排队，保留已写入内容，恢复原来的摘录通知。</p>
+          <p>{native.lastWrite && '最近写入 ' + new Date(native.lastWrite).toLocaleString() + '。'}关闭会取消排队，保留已写入内容，继续使用静默接力。</p>
           <button className="subtle-btn" disabled={busy} onClick={() => void toggleNative()}>关闭原会话同步</button>
         </> : confirm ? <>
           <p className="handoff-error">将修改以上两条原始会话，内容可能随下一次请求发送给另一家模型服务。客户端升级可能影响兼容性。每端仅保留最近一次写入前的备份。</p>
@@ -153,7 +203,7 @@ export function AppPairing({ session, overview, refresh, openThread, close }: Pr
             setTimeout(() => setCopied(false), 1800);
           }}>{copied ? '已复制' : '复制地址'}</button></div>
       </div>}
-      {pair ? !native && <p>验证时在目标 App 问「这次同步的来源、批次编号和上一条需求是什么？」再核对编号。脚本输出仅代表钩子运行。断开会停止后续传入，已收到的历史会保留。</p>
+      {pair ? <p>摘录随下一次提问传入。钩子输出和磁盘写入均无法确认窗口已显示。断开互通后保留已汇入的内容，单独添加的只读来源仍保留。</p>
         : <>
           <p>找不到对话时，在对应 App 的同一目录新建会话并发一条消息，然后刷新列表。</p>
           <p>配对会在两端用户级 hooks.json 中注册本地 Node.js 脚本，并把最近对话汇入统一会话。配对的用户消息和助手回复会进入另一家服务的模型上下文，请确认可以共享。</p>
