@@ -75,10 +75,17 @@ Codex 生成新的分页 JSONL。Antigravity 在 2.42.0 验证过，需本机已
 
 **默认选择「App 直连」。** 在统一会话中点「配对已有会话」，选择同一项目中的 Codex 和 Antigravity 原生对话。已经配对的可以直接使用。切换底部的 Agent，核对目标标题和 ID 尾号，按 Enter 发送，Shift + Enter 换行。只有选中的原生 App 会收到这次提问。原生 App 按自身权限执行任务，可能消耗额度或修改项目。
 
-- **Codex** 使用支持 `queue` 的 Codex 向目标线程排队。若已排队但还没看到提问，Hub 会尝试打开对应原生会话。若仍未接收，可点「打开 App」查看队列。
+- **Codex** 使用 `queue` 向目标会话发送消息。Hub 留在当前窗口，后台等待并同步回复。若长时间显示「已排队 · 等待接收」，可点「打开 Codex 会话」手动查看队列。
 - **Antigravity** 首次使用时点「安装直连组件」，在 Antigravity → Automations 启用「Session Hub Direct」。组件由 App 运行，仅处理本机 Hub 写入的、与当前配对和待发送记录一致的短时请求，通过 `agentapi send-message --as-user` 续聊。停用时不会改走其他发送方式。可在 Automations 关闭。
 - 「预览」显示原生气泡中的提问和已保存的固定约束。配对钩子可另外附上对端上下文。直连不自动附带 CLI 对话或重发全部历史。每次最多 96 KB。当前在 macOS 验证。
 - Hub 投递前保存待发送记录，按目标会话增量回读。已排队不代表已收到，等待期间可切换其他会话。重启只核对日志，不自动重发。长时间未收到回复时，请先在原生 App 核对授权、额度和执行状态。「停止等待」只解除 Hub 的等待，原生任务仍可能执行。日志延迟、改写或同时在原生窗口提问可能影响回复识别。
+
+### 在 App 直连中选择模型
+
+- **Antigravity** 选中后，在输入框底部点击「跟随 App」选择模型。默认不指定模型。指定后，Hub 通过 [Sidecar](https://antigravity.google/docs/sidecars/) 给本次 `agentapi send-message --as-user` 加上 `--model=<ID>`。在当前统一会话界面内切换 Agent 会保留选择，离开后重新打开恢复「跟随 App」。旧版组件需要点击「更新直连组件」，再去 Automations 关闭并重新开启 Session Hub Direct。
+- 下拉列表通过本机 `agy models` 查询候选项，缓存 5 分钟。可点击刷新按钮重新查询。查询不传入对话内容。未安装或未登录 agy 时，仍可使用「跟随 App」或 `pro`、`flash`、`flash_lite` 别名。需要支持 `--model` 的 Antigravity 版本。[实际可用模型及推理等级](https://antigravity.google/docs/models/)取决于 App 版本和账号权限。Hub 不会改用 CLI 代发。
+- **Codex** 点击「在 Codex 切换模型」，在打开的原生会话中选好模型，再回 Hub 发送。[codex queue](https://learn.chatgpt.com/docs/developer-commands?surface=cli#codex-queue) 沿用该会话的模型，无法单独覆盖本次消息的模型。
+- 「上次记录」和回复旁的模型名来自原生会话日志，可能滞后。选择模型后请以原生 App 实际处理结果为准。
 
 ### 其他发送方式
 

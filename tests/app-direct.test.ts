@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import test, { type TestContext } from 'node:test';
 import { SessionHubRegistry } from '../src/core/registry';
-import { AppDirect } from '../src/core/app-direct';
+import { AppDirect, parseModels } from '../src/core/app-direct';
 import { component, readDelivery, ttl } from '../src/core/app-sidecar';
 import type { AppDelivery } from '../src/shared/types';
 
@@ -110,7 +110,53 @@ test('组件离线不回退到 CLI，日志改写或目标 ID 不符时拒绝发
   assert.equal(calls,0);
 });
 
-test('安装的 Sidecar 调用 agentapi --as-user，仅投递当前配对的原文和约束', {skip:process.platform==='win32'}, async t => {
+test('模型列表只取合法 ID 和名称，忽略工具状态行和重复项', () => {
+  assert.deepEqual(parseModels([
+    'Fetching available models...', 'gemini-4-neon-high\tGemini Neon (High)',
+    'bad id\tname', '--help\tname', 'empty\t', 'gemini-4-neon-high\tGemini Neon (High)',
+    'claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)',
+  ].join('\r\n')), [
+    { id:'gemini-4-neon-high', label:'Gemini Neon (High)' },
+    { id:'claude-sonnet-5-5-low', label:'Claude Sonnet 5.5 (Low)' },
+  ]);
+});
+
+test('拒绝向 Codex 或旧组件发送指定模型，非法 ID 不保存也不投递', async t => {
+  const { chats, uid, link, direct, reg } = setup(t);
+  const inbox = path.join(reg.paths.hubDataDir,'bridge/direct');
+  fs.mkdirSync(inbox, { recursive:true });
+  fs.writeFileSync(path.join(inbox,'online'),String(process.pid));
+  assert.ok(direct.status().online);
+  assert.equal(direct.status().modelSelection,false);
+  const dispatch = async () => 'accepted' as const;
+  assert.throws(() => chats.sendDirect(link,'codex','测试',0,dispatch,'pro'),/Codex/);
+  for (const id of ['', '--model=pro', 'a b', 'a\n', 'x'.repeat(129), 123 as unknown as string])
+    assert.throws(() => chats.sendDirect(link,'antigravity','测试',0,dispatch,id),/模型/);
+  assert.equal(chats.activeDirect(uid),undefined);
+  const d=chats.sendDirect(link,'antigravity','测试',0,dispatch,'pro').direct!;
+  assert.equal(await direct.dispatch(d),'rejected');
+  assert.deepEqual(fs.readdirSync(inbox),['online']);
+  const file=path.join(reg.paths.hubDataDir,'threads',uid.slice(7),'thread.json');
+  const data=JSON.parse(fs.readFileSync(file,'utf8'));
+  data.direct.model='--help';
+  fs.writeFileSync(file,JSON.stringify(data));
+  assert.throws(()=>readDelivery(reg.paths.hubDataDir,link.id,d.id));
+});
+
+test('升级直连脚本保留已有组件配置', t => {
+  const { home, direct } = setup(t);
+  const folder=path.join(home,'.gemini/config/sidecars',component);
+  direct.install();
+  const file=path.join(folder,'sidecar.json');
+  const custom={ ...JSON.parse(fs.readFileSync(file,'utf8')), projectId: randomUUID() };
+  fs.writeFileSync(file, JSON.stringify(custom));
+  fs.writeFileSync(path.join(folder,'hub-direct.cjs'),'old');
+  direct.install();
+  assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')),custom);
+  assert.match(fs.readFileSync(path.join(folder,'hub-direct.cjs'),'utf8'),/--model=/);
+});
+
+test('安装的 Sidecar 调用 agentapi --as-user，模型参数与原文和约束分别传递', {skip:process.platform==='win32'}, async t => {
   const { home, chats, uid, ag, link, direct } = setup(t);
   const folder=path.join(home,'.gemini/config/sidecars',component);
   const capture=path.join(home,'args.jsonl');
@@ -125,6 +171,7 @@ test('安装的 Sidecar 调用 agentapi --as-user，仅投递当前配对的原�
   t.after(()=>{child.kill()});
   for(let i=0;i<40&&!direct.status().online;i++) await wait(50);
   assert.ok(direct.status().online);
+  assert.ok(direct.status().modelSelection);
   chats.saveConstraints(uid,'保持兼容');
   const prompt='固定约束\n保持兼容\n\n本轮请求\n请检查 "$HOME"\n第二行';
   chats.sendDirect(link,'antigravity','请检查 "$HOME"\n第二行',0,direct.dispatch);
@@ -135,6 +182,17 @@ test('安装的 Sidecar 调用 agentapi --as-user，仅投递当前配对的原�
   const update=chats.sync(uid,0);
   assert.equal(update.direct,undefined);
   assert.deepEqual(update.messages.slice(-2).map(m=>m.text),[prompt,'完成']);
+  const model='gemini-4-neon-high';
+  const ticket=chats.sendDirect(link,'antigravity','换个模型',0,direct.dispatch,model).direct!;
+  assert.equal(registry(home).chats.activeDirect(uid)?.model,model);
+  for(let i=0;i<60&&chats.activeDirect(uid)?.state==='sending';i++) await wait(50);
+  assert.equal(chats.activeDirect(uid)?.state,'queued');
+  assert.deepEqual(JSON.parse(fs.readFileSync(capture,'utf8').trim().split('\n')[1]),
+    ['send-message','--as-user','--model='+model,agId,'固定约束\n保持兼容\n\n本轮请求\n换个模型']);
+  fs.appendFileSync(ag,agRow('USER_INPUT',ticket.prompt)+line({type:'PLANNER_RESPONSE',content:'完成',model:'actual-model'}));
+  const reply=chats.sync(uid,0);
+  assert.equal(reply.direct,undefined);
+  assert.equal(reply.messages.at(-1)?.model,'actual-model');
 });
 
 test('Codex 入队传入原 ID 和单个多行参数，不启动 exec 或新会话', {skip:process.platform==='win32'}, async t => {

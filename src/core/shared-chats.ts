@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { CanonicalMessage, CanonicalSession, CanonicalSessionSummary, ChatAgent, SharedChat } from '../shared/ir';
 import { deriveTitle, directPrompt } from '../shared/ir';
 import type { AppTransport } from './app-direct';
+import { validModel } from './app-sidecar';
 import type { Link } from './native-hook';
 import type { AppDelivery, ChatUpdate } from '../shared/types';
 import { buildHandoffPrompt } from '../shared/handoff';
@@ -376,7 +377,7 @@ export class SharedChats {
         stamp: this.stamp(app.uid, app.sourceFilePath), anchor: signature(app.messages, app.messages.length) });
       if (!t.messages.some(m => m.nativeOrigin === app.uid)) {
         for (const m of app.messages.filter(m => !m.mirrored && !syntheticNotice(m) && m.text && m.phase !== 'commentary').slice(-12)) {
-          added.push({ role: m.role, text: m.text, id: '', timestamp: m.timestamp, authorAgent: app.agent, nativeOrigin: app.uid });
+          added.push({ role: m.role, text: m.text, id: '', timestamp: m.timestamp, model: m.model, authorAgent: app.agent, nativeOrigin: app.uid });
         }
       }
     }
@@ -439,7 +440,9 @@ export class SharedChats {
     this.save(t);
   }
 
-  sendDirect(link: Link, agent: ChatAgent, input: string, offset: number, dispatch: AppTransport) {
+  sendDirect(link: Link, agent: ChatAgent, input: string, offset: number, dispatch: AppTransport, model?: string) {
+    if (model !== undefined && agent !== 'antigravity') throw Error('请在 Codex 原会话内切换模型，未发送。');
+    if (model !== undefined && !validModel(model)) throw Error('模型 ID 无效，未发送。');
     const uid = link.thread;
     const t = this.read(uid);
     if (t.direct || t.pending || t.desktop || this.jobs.has(uid)) throw Error('请先等当前任务结束。');
@@ -457,7 +460,7 @@ export class SharedChats {
     const prompt = directPrompt(request, t.summary.shared.constraints);
     if (!request || prompt.includes('\0') || Buffer.byteLength(prompt) > 96000)
       throw Error('消息为空、含无效字符或超过直连上限（96 KB），未发送。');
-    const ticket: AppDelivery = { id: randomUUID(), linkId: link.id, agent, target, request, prompt,
+    const ticket: AppDelivery = { id: randomUUID(), linkId: link.id, agent, target, request, prompt, model,
       state: 'sending', created: Date.now() };
     t.direct = ticket;
     t.summary.shared.selected = agent;

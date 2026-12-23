@@ -9,6 +9,10 @@ import type { AppDelivery } from '../shared/types';
 
 export const component = 'agent-session-hub-direct';
 export const ttl = 12000;
+export const modelProtocol = 'models-v1';
+export function validModel(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value);
+}
 export const validId = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 
 export function readDelivery(hub: string, linkId: string, nonce: string) {
@@ -21,6 +25,7 @@ export function readDelivery(hub: string, linkId: string, nonce: string) {
   const d: AppDelivery = t.direct;
   const age = Date.now() - d?.created;
   if (!d || d.id !== nonce || d.linkId !== linkId || d.agent !== 'antigravity' ||
+      (d.model !== undefined && !validModel(d.model)) ||
       d.target !== link.antigravity.id || !validId.test(d.target) || d.state !== 'sending' ||
       !Number.isFinite(age) || age < 0 || age > ttl || t.summary.uid !== link.thread ||
       fs.realpathSync(t.summary.workspacePath) !== link.workspace ||
@@ -34,13 +39,14 @@ export function startSidecar(home: string) {
   const inbox = path.join(hub, 'bridge', 'direct');
   fs.mkdirSync(inbox, { recursive: true, mode: 0o700 });
   if (!fs.lstatSync(inbox).isDirectory()) throw Error('直连目录异常');
-  const heartbeat = () => fs.writeFileSync(path.join(inbox, 'online'), String(process.pid), { mode: 0o600 });
+  const heartbeat = () => fs.writeFileSync(path.join(inbox, 'online'), process.pid + ':' + modelProtocol, { mode: 0o600 });
   function poll() {
     for (const name of fs.readdirSync(inbox)) {
-      if (!name.endsWith('.request') || !validId.test(name.slice(0, -8))) continue;
-      const id = name.slice(0, -8);
+      // Legacy workers only claim .request and would silently ignore a model.
+      const [id, kind, extra] = name.split('.');
+      if (extra !== undefined || !validId.test(id) || (kind !== 'request' && kind !== modelProtocol)) continue;
       const base = path.join(inbox, id);
-      try { fs.renameSync(base + '.request', base + '.claimed'); }
+      try { fs.renameSync(path.join(inbox, name), base + '.claimed'); }
       catch { continue; } // A timeout or another instance has already claimed it.
       function finish(status: string) {
         try {
@@ -51,7 +57,9 @@ export function startSidecar(home: string) {
       try {
         const linkId = fs.readFileSync(base + '.claimed', 'utf8');
         const d = readDelivery(hub, linkId, id);
-        execFile('agentapi', ['send-message', '--as-user', d.target, d.prompt],
+        if ((kind === modelProtocol) !== !!d.model) throw Error('投递协议与模型选择不匹配');
+        const args = ['send-message', '--as-user', ...(d.model ? ['--model=' + d.model] : []), d.target, d.prompt];
+        execFile('agentapi', args,
           { timeout: 15000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
             if (err) return finish('unknown');
             try { finish(JSON.parse(stdout).error ? 'unknown' : 'accepted'); }

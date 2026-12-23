@@ -688,6 +688,7 @@ export function App() {
                         {session.shared && msg.role === 'assistant' && <div className="agent-author">
                           <span className={'dot ' + (msg.authorAgent ?? session.agent)} />
                           {agentFullName(msg.authorAgent ?? session.agent)}
+                          {msg.model && !msg.mirrored && <small className="reply-model" title="原生会话记录的模型">{msg.model}</small>}
                         </div>}
                         <MessageItem msg={msg} onLinkClick={handleLinkClick} />
                       </React.Fragment>

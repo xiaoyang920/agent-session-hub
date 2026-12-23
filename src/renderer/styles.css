@@ -1290,3 +1290,15 @@ html, body, #root {
 .direct-info code { color: var(--text-muted); font-size: 11px; }
 .direct-info [role=status], .direct-wait button { margin-left: auto; }
 .direct-ready { color: #08735e; }
+.model-picker { display: flex; align-items: center; gap: 5px; }
+.model-picker select {
+  max-width: 185px; padding: 4px 6px; border: 1px solid var(--border-default);
+  border-radius: 7px; font-size: 12px; background: #fafafa; color: var(--text-primary); cursor: pointer;
+}
+.model-picker button { display: flex; padding: 4px; }
+.model-picker button:disabled { opacity: .6; }
+@media (prefers-reduced-motion: no-preference) {
+  .model-picker .spin { animation: model-refresh 1.2s linear infinite; }
+  @keyframes model-refresh { to { transform: rotate(360deg); } }
+}
+.reply-model { color: var(--text-muted); font-weight: 400; font-size: 11px; overflow-wrap: anywhere; }

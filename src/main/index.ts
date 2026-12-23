@@ -81,23 +81,8 @@ async function openDirect(uid: string, linkId: string, agent: ChatAgent) {
 }
 
 // Keep importing replies even when the user navigates away or closes the window.
-// Only a fresh send may wake Codex. A restored ticket is read-only.
+// Opening a native thread is reserved for explicit user actions.
 const monitoring = new Set<string>();
-function monitorDirect(uid: string, wakeId?: string) {
-  monitoring.add(uid);
-  if (!wakeId) return;
-  const until = Date.now() + 18000;
-  function wake() {
-    try {
-      const d = registry.chats.sync(uid, 0).direct;
-      if (!d || d.id !== wakeId || d.agent !== 'codex') return;
-      if (d.state === 'sending' && Date.now() < until) setTimeout(wake, 750);
-      if (d.state === 'queued')
-        void openDirect(uid, d.linkId, d.agent).catch(() => { /* manual open remains available */ });
-    } catch { /* keep waiting for the log */ }
-  }
-  setTimeout(wake, 1800);
-}
 
 function registerIpcHandlers(): void {
   const copies = new NativeCopies(registry);
@@ -150,19 +135,22 @@ function registerIpcHandlers(): void {
   ipcMain.handle('hub:preview-chat', (_e, uid: string, agent: ChatAgent, text: string, desktop?: boolean) =>
     registry.chats.preview(uid, agent, text, desktop));
   ipcMain.handle('hub:direct-status', () => direct.status());
+  ipcMain.handle('hub:direct-models', (_e, refresh) => direct.models(refresh === true));
   ipcMain.handle('hub:direct-install', () => {
     direct.install();
     openDesktop('antigravity');
   });
   ipcMain.handle('hub:direct-open', (_e, uid: string, id: string, agent: ChatAgent) => openDirect(uid, id, agent));
   ipcMain.handle('hub:direct-dismiss', (_e, uid: string, id: string) => registry.chats.dismissDirect(uid, id));
-  ipcMain.handle('hub:direct-send', (_e, uid: string, id: string, agent: ChatAgent, text: string, offset: number) => {
+  ipcMain.handle('hub:direct-send', (_e, uid: string, id: string, agent: ChatAgent, text: string, offset: number, model?: string) => {
     const link = registry.bridge.directLink(uid, id, agent);
     const status = direct.status();
     if (agent === 'antigravity' && !status.online) throw Error('请在 Antigravity 的 Automations 启用 Session Hub Direct。未发送。');
+    if (agent === 'antigravity' && model !== undefined && !status.modelSelection)
+      throw Error('请更新并重新启用 Session Hub Direct 后再指定模型。未发送。');
     if (agent === 'codex' && !status.codex) throw Error('未找到支持 queue 的 Codex。未发送。');
-    const result = registry.chats.sendDirect(link, agent, text, offset, direct.dispatch);
-    monitorDirect(uid, result.direct?.id);
+    const result = registry.chats.sendDirect(link, agent, text, offset, direct.dispatch, model);
+    monitoring.add(uid);
     return result;
   });
   ipcMain.handle('hub:desktop-chat', (_e, uid: string, agent: ChatAgent, text: string) => {
@@ -298,7 +286,7 @@ app.whenReady().then(async () => {
   catch { console.warn('本地钩子更新失败，请检查 Hub 数据目录的访问权限。'); }
   if (registry.bridge.list().length) await startPanel();
   for (const link of registry.bridge.list()) {
-    try { if (registry.chats.activeDirect(link.thread)) monitorDirect(link.thread); }
+    try { if (registry.chats.activeDirect(link.thread)) monitoring.add(link.thread); }
     catch { /* A damaged thread must not block startup. */ }
   }
   const watch = setInterval(() => {

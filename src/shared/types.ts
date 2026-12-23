@@ -66,7 +66,10 @@ export interface DirectStatus {
   installed: boolean;
   online: boolean;
   codex: boolean;
+  modelSelection: boolean;
 }
+
+export interface DirectModel { id: string; label: string }
 
 export interface AppDelivery {
   id: string;
@@ -76,6 +79,7 @@ export interface AppDelivery {
   created: number;
   request: string;
   prompt: string;
+  model?: string;
   state: 'sending' | 'queued' | 'seen' | 'unknown';
   issue?: string;
   observed?: boolean;
@@ -184,8 +188,9 @@ export interface SessionHubApi {
   createChat: (sourceUid?: string) => Promise<CanonicalSessionSummary | null>;
   syncChat: (uid: string, offset: number) => Promise<ChatUpdate>;
   directStatus: () => Promise<DirectStatus>;
+  directModels: (refresh?: boolean) => Promise<DirectModel[]>;
   installDirect: () => Promise<void>;
-  sendDirect: (uid: string, linkId: string, agent: ChatAgent, request: string, offset: number) => Promise<ChatUpdate>;
+  sendDirect: (uid: string, linkId: string, agent: ChatAgent, request: string, offset: number, model?: string) => Promise<ChatUpdate>;
   dismissDirect: (uid: string, id: string) => Promise<void>;
   openDirect: (uid: string, linkId: string, agent: ChatAgent) => Promise<void>;
   openDesktopChat: (uid: string, agent: ChatAgent, text: string) => Promise<boolean>;

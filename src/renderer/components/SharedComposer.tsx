@@ -1,10 +1,47 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUp, CircleAlert, Eye, Square, X, ExternalLink } from 'lucide-react';
+import { ArrowUp, CircleAlert, Eye, Square, X, ExternalLink, RefreshCw } from 'lucide-react';
 import { directPrompt, runLabels, type CanonicalSession, type ChatAgent } from '../../shared/ir';
-import type { AppLinkStatus, ChatUpdate, DirectStatus } from '../../shared/types';
+import type { AppLinkStatus, ChatUpdate, DirectModel, DirectStatus } from '../../shared/types';
 
 export const chatNames = { codex: 'Codex', antigravity: 'Antigravity' };
 const agents = Object.keys(chatNames) as ChatAgent[];
+const aliases = ['pro', 'flash', 'flash_lite'];
+
+function ModelPicker({ value, disabled, onChange }: {
+  value: string; disabled: boolean; onChange: (value: string) => void;
+}) {
+  const [models, setModels] = useState<DirectModel[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  async function load(refresh = false) {
+    setLoading(true);
+    const list = await window.sessionHub.directModels(refresh).catch(() => []);
+    if (list.length) setModels(list);
+    setFailed(!list.length);
+    setLoading(false);
+  }
+  useEffect(() => { void load(); }, []);
+  const missing = value && !aliases.includes(value) && !models.some(m => m.id === value);
+  return <div className="model-picker">
+    <select aria-label="Antigravity 模型" value={value} disabled={disabled}
+      title={value || '未指定模型，由 Antigravity 决定'} onChange={e => onChange(e.target.value)}>
+      <option value="">跟随 App</option>
+      {missing && <option value={value}>{value} {loading ? '' : '（列表外）'}</option>}
+      {!!models.length && <optgroup label="本机 agy 候选 · 以 App 为准">
+        {models.filter(m => !aliases.includes(m.id)).map(m =>
+          <option key={m.id} value={m.id} title={m.id}>{m.label}</option>)}
+      </optgroup>}
+      <optgroup label="Antigravity 模型别名">
+        {aliases.map(id => <option value={id} key={id}>{id}</option>)}
+      </optgroup>
+      {loading && <option disabled>正在查询候选模型…</option>}
+      {failed && <option disabled>未获取新列表，请检查 agy 登录</option>}
+    </select>
+    <button className="work-toggle" aria-label="刷新模型列表" disabled={loading || disabled}
+      title={failed ? '未获取新列表，请检查本机 agy 安装及登录后重试' : '用 agy models 刷新候选列表'}
+      onClick={() => void load(true)}><RefreshCw size={13} className={loading ? 'spin' : ''} /></button>
+  </div>;
+}
 
 interface Props {
   session: CanonicalSession;
@@ -20,6 +57,7 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
   const [agent, setAgent] = useState<ChatAgent>(shared.selected);
   const [mode, setMode] = useState<'app' | 'desktop' | 'cli'>('app');
   const [connection, setConnection] = useState<DirectStatus>();
+  const [choice, setChoice] = useState<{ link: string; model: string }>();
   const direct = mode === 'app';
   const desktop = mode === 'desktop';
   const [openFailed, setOpenFailed] = useState(false);
@@ -40,8 +78,19 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
   const binding = shared.bindings[agent];
   const failure = snapshot?.failure;
   const ready = agent === 'codex' ? connection?.codex : connection?.online;
-  const installed = direct ? !!pair && !!ready : desktop || available.includes(agent);
+  const picking = direct && agent === 'antigravity' && !!pair;
+  const model = picking && choice?.link === pair.id ? choice.model : undefined;
+  const installed = direct ? !!pair && !!ready && (!model || connection?.modelSelection) : desktop || available.includes(agent);
   const target = pair?.[agent];
+  const lastModel = React.useMemo(() => {
+    if (!target) return;
+    const origin = agent + ':' + target.id;
+    for (let i = session.messages.length - 1; i >= 0; i--) {
+      const m = session.messages[i];
+      if (m.role === 'assistant' && m.model && !m.mirrored &&
+          (m.nativeOrigin === origin || (!m.nativeOrigin && !m.authorAgent && shared.sourceUid === origin))) return m.model;
+    }
+  }, [session.messages, agent, target?.id, shared.sourceUid]);
   const refreshDirect = () => window.sessionHub.directStatus().then(s => {
     if (alive.current) setConnection(s);
   }).catch(e => setError(String(e)));
@@ -134,7 +183,7 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
         return;
       }
       const update = direct
-        ? await window.sessionHub.sendDirect(uid, pair!.id, agent, request, offset.current)
+        ? await window.sessionHub.sendDirect(uid, pair!.id, agent, request, offset.current, model || undefined)
         : await window.sessionHub.sendChat(uid, agent, request, offset.current, reset);
       if (!alive.current) return;
       version.current++;
@@ -159,7 +208,9 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
         <button className="work-toggle" aria-expanded={editing} onClick={() => setEditing(v => !v)} disabled={editing && dirty}>
           {editing ? '收起工作状态' : '工作状态'} · {dirty ? '约束待保存' : shared.constraints ? '已固定约束' : '添加约束'}
         </button>
-        <span>{direct ? '原生会话 · ' + (pair ? '沿用已配对的上下文' : '尚未配对') : last ? chatNames[last.agent] + ' · ' + runLabels[last.status] + ' · ' + last.tools + ' 项工具记录'
+        <span>{direct ? !pair ? '原生会话 · 尚未配对' :
+          [(agent === 'codex' ? '跟随 Codex 会话模型' : 'Antigravity 原生会话'), lastModel && '上次记录 ' + lastModel].filter(Boolean).join(' · ')
+          : last ? chatNames[last.agent] + ' · ' + runLabels[last.status] + ' · ' + last.tools + ' 项工具记录'
           : '执行记录保存在本机'}</span>
       </div>
       {editing && <div className="work-panel">
@@ -189,11 +240,17 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
               !connection ? '检测中…' : ready ? (agent === 'codex' ? '可投递' : '已连接') : '未连接'}
           </span>
           <button className="work-toggle" onClick={() => void window.sessionHub.openDirect(uid, pair.id, agent)
-            .catch(e => setError(String(e)))}>打开 App</button>
+            .catch(e => setError(String(e)))}>{agent === 'codex'
+              ? (delivery ? '打开 Codex 会话 ↗' : '在 Codex 切换模型 ↗') : '打开 App'}</button>
         </> : <>
           <span>选择同一项目的两个已有会话，消息只发给选中的 App。</span>
           <button className="work-toggle" onClick={onPair}>配对已有会话</button>
         </>}
+      </div>}
+      {picking && connection?.online && !connection.modelSelection && !busy && <div className="chat-warning">
+        <span>当前组件只支持跟随 App。更新后请在 Automations 关闭再开启 Session Hub Direct。</span>
+        <button className="subtle-btn" onClick={() => void window.sessionHub.installDirect()
+          .then(refreshDirect).catch(e => setError(String(e)))}>更新直连组件</button>
       </div>}
       {direct && pair && !delivery && connection && !ready && <div className="chat-warning">
         {agent === 'codex' ? <span>未找到支持 queue 的 Codex。请检查桌面版安装。</span> : <>
@@ -247,6 +304,9 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
               <span className={'dot ' + id} />{chatNames[id]}
             </button>)}
           </div>
+          {picking && (connection?.modelSelection || model || delivery?.model) &&
+            <ModelPicker value={delivery ? delivery.model ?? '' : model ?? ''} disabled={busy}
+              onChange={value => setChoice({ link: pair.id, model: value })} />}
           <select className="mode-select" aria-label="交互方式" disabled={busy}
             value={mode} onChange={e => {
               const next = e.target.value as typeof mode;
@@ -279,7 +339,7 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
       <div className="doc-modal-card" role="dialog" aria-label="同步预览" onClick={e => e.stopPropagation()}>
         <div className="doc-modal-header">
           <div>
-            <div className="doc-modal-title">发给 {chatNames[agent]} · 约 {preview.length.toLocaleString()} 字</div>
+            <div className="doc-modal-title">发给 {chatNames[agent]}{direct && ' · ' + (model || '跟随 App')} · 约 {preview.length.toLocaleString()} 字</div>
             <div className="doc-modal-path">{direct ? '发送到 ' + target?.title + '。已启用的原生钩子可另外补充上下文。' : desktop ? '桌面端使用独立接力包，长内容会复制为本地文件引用。请保留开头的同步标记。' : '仅显示本次新增输入。发送前会再次同步，超长内容可通过本地文件传递。'}</div>
           </div>
           <button className="ghost-icon-btn" aria-label="关闭" onClick={() => setPreview('')}><X size={15} /></button>
