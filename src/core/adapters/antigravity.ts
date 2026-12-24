@@ -287,11 +287,16 @@ export class AntigravityAdapter implements AgentAdapter {
       if (!summaryOnly) turn.antigravity(obj);
       if (type === 'GENERIC' && pendingTools.length) {
         const call = pendingTools.shift()!;
+        call.execution = obj.status === 'ERROR' || obj.status === 'FAILED' || !!Number(obj.exit_code) ? 'failed' : 'completed';
         if (Number.isInteger(obj.exit_code) && call.kind === 'shell_run') attachResult(call, 'exit code: ' + obj.exit_code);
       } else if (type === 'TOOL_RESPONSE' || type === 'TOOL_RESULT') {
         const id = obj.tool_call_id ?? obj.call_id;
         const call = typeof id === 'string' && calls.get(id);
-        if (call) attachResult(call, obj.content ?? obj.result ?? obj.output);
+        if (call) {
+          pendingTools = pendingTools.filter(t => t !== call);
+          call.execution = obj.error || obj.is_error || !!Number(obj.exit_code) ? 'failed' : 'completed';
+          attachResult(call, obj.content ?? obj.result ?? obj.output);
+        }
       } else if (type === 'CHECKPOINT') {
         wasCompacted = true;
         lastCheckpointMsgIdx = messages.length;
@@ -344,11 +349,13 @@ export class AntigravityAdapter implements AgentAdapter {
             const id = tObj.id ?? tObj.call_id ?? tObj.tool_call_id;
             if (typeof id === 'string') calls.set(id, tc);
             attachResult(tc, tObj.result ?? tObj.output);
+            tc.execution = tObj.error || !!Number(tObj.exit_code) ? 'failed'
+              : tObj.result != null || tObj.output != null || tObj.exit_code != null ? 'completed' : 'pending';
           }
           toolCalls.push(tc);
         }
 
-        pendingTools = toolCalls.slice();
+        pendingTools = toolCalls.filter(t => t.execution === 'pending');
         if (!text && toolCalls.length === 0) continue;
 
         if (!summaryOnly) {
@@ -417,7 +424,7 @@ export class AntigravityAdapter implements AgentAdapter {
         activeContext,
         filesTouched: [...filesTouched],
         commandsRun: [...commandsRun],
-        metadata: { sourceFormat: 'antigravity-transcript-jsonl', latestLogBytes: Buffer.byteLength(raw) },
+        metadata: { sourceFormat: 'antigravity-transcript-jsonl', openUser: turn.openUser, latestLogBytes: Buffer.byteLength(raw) },
       },
     };
   }

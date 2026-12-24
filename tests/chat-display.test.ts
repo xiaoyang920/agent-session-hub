@@ -85,3 +85,11 @@ test('interleaved native tasks replace only their own plan until a new turn begi
   const plans = turns.flatMap(t => t.blocks.flatMap(b => b.type === 'activity' && b.plan ? [[t.first.id, b.plan[0].status]] : []));
   assert.deepEqual(plans, [['2', 'pending'], ['3', 'done'], ['5', 'in_progress']]);
 });
+
+test('按原生操作计数，不把外层 exec 或计划更新重复计算为命令', () => {
+  const tool: CanonicalToolCall = { ...run, name: 'exec', actions: [
+    {kind:'file_read',summary:'cat a.ts'}, {kind:'search',summary:'rg foo'}, {kind:'search',summary:'rg bar'},
+    {kind:'shell_run',summary:'npm test'}, {kind:'file_write',summary:'a.ts'},
+  ] };
+  assert.equal(activityTitle([tool, steps('done')]), '读取文件 1 次 · 搜索 2 次 · 运行 1 条命令 · 编辑文件 1 次');
+});

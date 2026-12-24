@@ -33,6 +33,7 @@ export const runLabels: Record<RunStatus, string> = {
 };
 
 export interface SharedChat {
+  toolRevision?: number;
   constraints?: string;
   lastRun?: RunFacts;
   lastTest?: string;
@@ -57,7 +58,17 @@ export type NormalizedToolKind =
   | 'agent'
   | 'other';
 
+export interface NativeAction {
+  kind: NormalizedToolKind;
+  summary: string;
+  exitCode?: number;
+  failed?: boolean;
+}
+
 export interface CanonicalToolCall {
+  /** Public native events inside a single tool wrapper, for display only. */
+  actions?: NativeAction[];
+  execution?: 'pending' | 'completed' | 'failed';
   /** Native tool name from source agent (e.g. run_command, Bash, edit_file) */
   name: string;
   /** Normalized semantic category so any target agent understands what happened */
@@ -77,6 +88,8 @@ export interface CanonicalMessage {
   phase?: string;
   authorAgent?: AgentId;
   nativeOrigin?: string;
+  nativeMessageId?: string;
+  toolRevision?: number;
   mirrored?: boolean;
   run?: RunFacts;
   /** Primary visible text content */
@@ -156,29 +169,7 @@ export interface CanonicalSession extends CanonicalSessionSummary {
   metadata: Record<string, unknown>;
 }
 
-/** Classifies a raw tool name from any agent into a normalized semantic kind. */
-export function classifyToolKind(toolName: string): NormalizedToolKind {
-  const lower = toolName.toLowerCase();
-  if (/(read_file|view_file|cat|open_file|get_file|read$)/.test(lower)) {
-    return 'file_read';
-  }
-  if (/(write_file|edit_file|replace|patch|apply_patch|create_file|str_replace|multi_replace)/.test(lower)) {
-    return 'file_write';
-  }
-  if (/(run_command|shell|bash|exec|terminal|command)/.test(lower)) {
-    return 'shell_run';
-  }
-  if (/(grep|find|search|glob|list_dir|rg|ripgrep)/.test(lower)) {
-    return 'search';
-  }
-  if (/(web|fetch|browse|url|http|browser)/.test(lower)) {
-    return 'web';
-  }
-  if (/(subagent|agent|swarm|task|delegate)/.test(lower)) {
-    return 'agent';
-  }
-  return 'other';
-}
+export { classifyToolKind, summarizeToolArgs } from '../core/tool-summary';
 
 /** Builds a clean single-line title from raw user prompt text. */
 export function deriveTitle(rawText: string, fallback: string): string {
@@ -188,26 +179,6 @@ export function deriveTitle(rawText: string, fallback: string): string {
     .trim();
   if (!cleaned) return fallback;
   return cleaned.length > 90 ? cleaned.slice(0, 90) + '…' : cleaned;
-}
-
-/** Summarizes a tool call's arguments into a concise string. */
-export function summarizeToolArgs(name: string, args?: Record<string, unknown>): string {
-  if (!args) return name;
-  const candidateKeys = [
-    'Path', 'path', 'file_path', 'filePath', 'AbsolutePath', 'TargetFile',
-    'CommandLine', 'command', 'cmd',
-    'query', 'Query', 'pattern', 'Pattern',
-    'url', 'Url', 'Prompt', 'prompt',
-  ];
-  for (const key of candidateKeys) {
-    const val = args[key];
-    if (typeof val === 'string' && val.trim()) {
-      const single = val.replace(/\s+/g, ' ').trim();
-      return single.length > 140 ? single.slice(0, 140) + '…' : single;
-    }
-  }
-  const keys = Object.keys(args).slice(0, 3);
-  return keys.length ? `${name}(${keys.join(', ')})` : name;
 }
 
 // Native Apps already have history and paired hooks. Only include explicit user rules.

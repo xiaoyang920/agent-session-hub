@@ -5,7 +5,8 @@ import type { CanonicalSession, ChatAgent } from '../shared/ir';
 import type { AppLinkStatus } from '../shared/types';
 import { findExecutable, type PlatformPaths } from './paths';
 import { shellQuotePosix, shellQuoteWinCmd } from './launcher';
-import { appendCheckpoint, hookTurns, initialCursor, selectTurns, writePrivate, type Cursor, type Link } from './native-hook';
+import { NativeActivity } from './native-activity';
+import { hookTurns, initialCursor, selectTurns, writePrivate, type Cursor, type Link } from './native-hook';
 import { validId } from './app-sidecar';
 import type { SharedChats } from './shared-chats';
 
@@ -92,7 +93,7 @@ export class AppBridge {
     const id = link.id + agent;
     const last = this.previews.get(id);
     if (last?.key === key) return last.count;
-    const count = appendCheckpoint(hookTurns(source, file, { ...cursor }), point).length;
+    const count = hookTurns(source, file, { ...cursor }, point).length;
     this.previews.set(id, { key, count });
     return count;
   }
@@ -109,7 +110,11 @@ export class AppBridge {
             pending = this.pending(link, agent, cursor);
           } catch { /* A moving log is not proof of an empty queue. */ }
           const log = agent === 'codex' ? ownLog ?? codex.file : antigravity.file;
-          return { seen, injected, error, batch, count, pending, ...receipt(agent, log, batch) };
+          const trace = cursor.lastTrace && /^native-(codex|antigravity)-[a-f0-9-]{36}\.jsonl$/.test(cursor.lastTrace)
+            && /^shared:[a-f0-9-]{36}$/i.test(thread)
+            ? path.join(this.paths.hubDataDir, 'threads', thread.slice(7), 'traces', cursor.lastTrace) : undefined;
+          return { seen, injected, error, batch, count, pending, trace: trace && fs.existsSync(trace) ? trace : undefined,
+            ...receipt(agent, log, batch) };
         } catch { return { error: '本地同步状态不可读，请重新配对' }; }
       };
       return { id, workspace, thread, codex: { id: codex.id, title: codex.title },
@@ -124,7 +129,7 @@ export class AppBridge {
   }
 
   private installScripts() {
-    for (const name of ['message-text.js', 'native-hook.js']) {
+    for (const name of ['message-text.js', 'tool-summary.js', 'tool-records.js', 'native-activity.js', 'native-hook.js']) {
       const code = fs.readFileSync(path.join(__dirname, name), 'utf8');
       const dest = path.join(this.root, name);
       if (readOptional(dest) !== code) writePrivate(dest, code);
@@ -215,6 +220,9 @@ export class AppBridge {
         throw Error('会话正在更新，请等当前回复结束后再配对。');
       }
       const cursor = initialCursor(source.sourceFilePath, selected, offset);
+      // First contact gets the latest native task, never a replay of every old tool.
+      const last = source.messages.map(m => m.role === 'user' && !m.mirrored).lastIndexOf(true);
+      cursor.seedActivity = new NativeActivity().collect(source.messages.slice(last + 1)).summary() || undefined;
       writePrivate(path.join(dir, dest + '.json'), JSON.stringify(cursor));
     };
     let uid: string | undefined;

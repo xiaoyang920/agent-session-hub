@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { Check, ChevronRight, Circle, CircleCheck, CircleDashed, CircleHelp, Copy, FileText } from 'lucide-react';
+import { BookOpen, LoaderCircle, SquareTerminal, Check, ChevronRight, Circle, CircleCheck, CircleDashed, CircleHelp, Copy, FileText } from 'lucide-react';
 import { runLabels, type AgentId, type CanonicalMessage, type CanonicalToolCall } from '../../shared/ir';
-import { activityTitle, focusText, readPlan, type DisplayTurn, type PlanStep } from '../chat-display';
+import type { NativeLive } from '../../shared/types';
+import { actions, activityTitle, staleProgressMs, focusText, readPlan, type DisplayTurn, type PlanStep } from '../chat-display';
 import { MarkdownView } from './MarkdownView';
 
 interface MessageItemProps {
@@ -140,7 +141,14 @@ function ToolDetail({ tool }: { tool: CanonicalToolCall }) {
   return (
     <li className="tool-entry">
       <strong>{tool.name}</strong>
+      {tool.execution && <span className={'tool-state ' + tool.execution}>
+        {{ pending: '暂无结果', completed: '已返回', failed: '执行异常' }[tool.execution]}
+      </span>}
       {detail && detail !== tool.name && <span>{detail}</span>}
+      {tool.actions?.map((action, i) => <div key={i}>
+        {actions[action.kind]} · {action.summary}
+        {action.exitCode !== undefined ? ' · 退出码 ' + action.exitCode : action.failed ? ' · 失败' : ''}
+      </div>)}
       {tool.resultPreview && <pre>{tool.resultPreview}</pre>}
     </li>
   );
@@ -149,10 +157,13 @@ function ToolDetail({ tool }: { tool: CanonicalToolCall }) {
 function Activity({ tools, focus }: { tools: CanonicalToolCall[]; focus?: string }) {
   const [open, setOpen] = useState(false);
   const title = activityTitle(tools);
+  const Icon = tools.some(t => ['file_read', 'search'].includes(t.kind) ||
+    t.actions?.some(a => ['file_read', 'search'].includes(a.kind))) ? BookOpen : SquareTerminal;
   return (
     <div className="tool-block">
       <button className="tool-disclosure" aria-expanded={open} onClick={() => setOpen(v => !v)}
         title={title + ' · ' + tools.length + ' 项记录'}>
+        <Icon size={14} aria-hidden="true" />
         <span>{focus || title}</span>
         <ChevronRight size={14} aria-hidden="true" />
       </button>
@@ -191,4 +202,22 @@ export function ChatTurn({ turn: { first, blocks, model }, agent, author, onLink
       )}
     </div>
   );
+}
+
+export function LiveProgress({ item, name }: { item: NativeLive; name: string }) {
+  const [now, setNow] = useState(Date.now);
+  React.useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const elapsed = Math.max(0, Math.floor((now - item.started) / 1000));
+  const stale = now - item.updated >= staleProgressMs;
+  return <div className="turn-item native-live">
+    {stale ? <CircleDashed size={15} /> : <LoaderCircle className="spin" size={15} />}
+    <span role="status">{name} · {stale ? '等待新进度，请查看原生 App' : <>
+      {item.tools ? '正在执行' : '处理中'}{item.action && ' · ' + item.action}
+      {!!item.pending && ' · ' + item.pending + ' 项待返回'}
+    </>}</span>
+    <time dateTime={'PT' + elapsed + 'S'}>{elapsed >= 60 && Math.floor(elapsed / 60) + ' 分 '}{elapsed % 60} 秒</time>
+  </div>;
 }

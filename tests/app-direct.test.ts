@@ -280,3 +280,101 @@ test('Codex 入队传入原 ID 和单个多行参数，不启动 exec 或新会�
   assert.equal(chats.activeDirect(uid)?.state,'queued');
   assert.deepEqual(JSON.parse(fs.readFileSync(capture,'utf8')),['queue','--thread',cxId,'--message='+prompt]);
 });
+
+test('中断时只注入一份执行摘要，保留最新任务和读取线索，工具原文留在本机', t => {
+  const { chats, uid, ag, link, hook } = setup(t);
+  chats.sendDirect(link, 'antigravity', '排查接口', 0, accept);
+  fs.appendFileSync(ag, agRow('USER_INPUT', '排查接口') +
+    line({ type: 'PLANNER_RESPONSE', content: '找到异常', tool_calls: [
+      { name: 'read_file', args: { Path: 'src/api.ts' } },
+      { name: 'update_steps', args: { steps: '[{"title":"核对鉴权","status":"in_progress"}]' } },
+      { name: 'run_command', args: { CommandLine: 'npm test' } },
+    ] }) + agRow('GENERIC', 'RAW_SOURCE') + agRow('GENERIC', 'ok') +
+    line({ type: 'GENERIC', exit_code: 1, content: 'RAW_OUTPUT' }) + agRow('ERROR', 'quota exceeded'));
+  const point = chats.sync(uid, 0).checkpoint!;
+  assert.match(point.details, /核对鉴权/);
+  const text = JSON.parse(hook('codex')).hookSpecificOutput.additionalContext;
+  for (const key of ['断点接力', '本机详情', 'src/api.ts', '找到异常', '核对鉴权', 'npm test', '退出码 1'])
+    assert.equal(text.split(key).length, 2, text);
+  assert.doesNotMatch(text, /RAW_SOURCE|RAW_OUTPUT|【执行摘要/);
+  assert.deepEqual(JSON.parse(hook('codex')), {});
+});
+
+test('Codex 直连原位刷新公开执行事件、晚到的结果与停止状态', async t => {
+  const { home, chats, uid, cx, link } = setup(t);
+  const call = (payload: object) => line({type:'response_item', payload});
+  const turn_id = randomUUID();
+  chats.sendDirect(link,'codex','核对进度',0,accept);
+  await wait(1);
+  assert.deepEqual(chats.sync(uid,0).live, []);
+  fs.appendFileSync(cx, event('task_started',{turn_id}) + cxRow('user','核对进度') +
+    cxRow('assistant','开始检查','commentary'));
+  const initial = chats.sync(uid,0);
+  const offset = initial.shared.count;
+  assert.equal(initial.direct?.state,'seen');
+  assert.equal(initial.live?.[0].tools,0);
+  const id = initial.messages.at(-1)!.id;
+
+  fs.appendFileSync(cx,call({type:'custom_tool_call', name:'exec', call_id:'cmd', input:'npm test'}));
+  const running = chats.sync(uid,offset);
+  assert.equal(running.live?.[0].pending,1);
+  assert.equal(running.messages.length,0);
+  assert.equal(running.toolUpdates?.[0].id,id);
+  assert.equal(running.toolUpdates?.[0].toolCalls?.[0].execution,'pending');
+  assert.equal(chats.sync(uid,offset,running.shared.toolRevision).toolUpdates,undefined);
+  fs.appendFileSync(cx,event('item_completed',{item:{type:'CommandExecution',id:'exec-A',parsed_cmd:[
+    {type:'read',cmd:'cat a.ts'},{type:'search',cmd:'rg test'},{type:'unknown',cmd:'npm test'}
+  ],exit_code:0}}) + event('item_completed',{item:{type:'FileChange',changes:{'src/a.ts':{}}}}));
+  const activity = chats.sync(uid,offset,running.shared.toolRevision);
+  assert.deepEqual(activity.toolUpdates?.[0].toolCalls?.[0].actions?.map(a=>a.kind),
+    ['file_read','search','shell_run','file_write']);
+  fs.appendFileSync(cx,call({type:'custom_tool_call_output',call_id:'cmd',output:'done'}) +
+    cxRow('assistant','核对完成','final_answer') + event('task_complete',{turn_id,last_agent_message:'核对完成'}));
+  const done = chats.sync(uid,offset,activity.shared.toolRevision);
+  assert.equal(done.toolUpdates?.[0].toolCalls?.[0].execution,'completed');
+  assert.deepEqual(done.live,[]);
+  assert.equal(done.direct,undefined);
+  assert.equal(done.messages.length,1);
+  assert.equal(registry(home).chats.session(uid).messages.find(m=>m.id===id)?.toolCalls?.[0].resultPreview,'done');
+});
+
+test('Antigravity 直连仅追加结果时也更新，额度耗尽后清除运行状态', async t => {
+  const { chats, uid, ag, link } = setup(t);
+  chats.sendDirect(link,'antigravity','验证脚本',0,accept);
+  fs.appendFileSync(ag,agRow('USER_INPUT','验证脚本') + line({type:'PLANNER_RESPONSE',content:'执行中',
+    tool_calls:[{name:'run_command',args:{CommandLine:'npm test'}}]}));
+  const initial = chats.sync(uid,0);
+  assert.equal(initial.live?.[0].agent,'antigravity');
+  assert.equal(initial.live?.[0].pending,1);
+  fs.appendFileSync(ag,line({type:'GENERIC',exit_code:2}));
+  const result = chats.sync(uid,initial.shared.count,initial.shared.toolRevision);
+  assert.equal(result.live?.[0].pending,0);
+  assert.equal(result.toolUpdates?.[0].toolCalls?.[0].execution,'failed');
+  assert.equal(result.messages.length,0);
+  fs.appendFileSync(ag,line({type:'ERROR',error:'quota exceeded'}));
+  const stopped = chats.sync(uid,initial.shared.count,result.shared.toolRevision);
+  assert.deepEqual(stopped.live,[]);
+  assert.equal(stopped.direct,undefined);
+  assert.ok(stopped.checkpoint);
+});
+
+test('原生窗口发起的任务会显示，归档式旧进度、结束事件和解除配对不留下运行状态', t => {
+  const { chats, uid, cx, ag, link, reg } = setup(t);
+  const step = (role: string, text: string) => line({ type:'response_item', timestamp:new Date().toISOString(),
+    payload:{type:'message',role,phase:'commentary',content:[{text}]} });
+  const turn_id = randomUUID();
+  fs.appendFileSync(cx,event('task_started',{turn_id})+step('user','检查'));
+  assert.deepEqual(chats.sync(uid,0).live,[]);
+  fs.appendFileSync(cx,step('assistant','检查中'));
+  assert.equal(chats.sync(uid,0).live?.[0].agent,'codex');
+  fs.appendFileSync(cx,event('task_complete',{turn_id}));
+  assert.deepEqual(chats.sync(uid,0).live,[]);
+  const work = (created_at: string) => line({type:'USER_INPUT',content:'读取',created_at}) +
+    line({type:'PLANNER_RESPONSE',content:'',created_at,tool_calls:[{name:'view_file',args:{Path:'a.ts'}}]});
+  fs.appendFileSync(ag,work(new Date(Date.now()-360000).toISOString()));
+  assert.deepEqual(chats.sync(uid,0).live,[]);
+  fs.appendFileSync(ag,work(new Date().toISOString()));
+  assert.equal(chats.sync(uid,0).live?.[0].agent,'antigravity');
+  reg.bridge.disconnect(link.id);
+  assert.deepEqual(chats.sync(uid,0).live,[]);
+});

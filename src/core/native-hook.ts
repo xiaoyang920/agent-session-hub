@@ -1,4 +1,4 @@
-// Installed with message-text.js in the user's private Hub directory.
+// Installed with its local dependencies in the user's private Hub directory.
 // Only local files and Node built-ins are needed while the Hub is closed.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { ChatAgent, CanonicalMessage } from '../shared/ir';
 import type { DirectCheckpoint } from '../shared/types';
 import { extractCodexContent, isCodexBoilerplate, isMirrorTurn, redact, unwrapAntigravityUserText } from './message-text';
+import { NativeActivity, type ActivityState } from './native-activity';
 
 export interface Link {
   id: string;
@@ -16,7 +17,9 @@ export interface Link {
 }
 
 type Turn = Pick<CanonicalMessage, 'role' | 'text' | 'phase'>;
-export interface Cursor {
+export interface Cursor extends ActivityState {
+  seedActivity?: string;
+  lastTrace?: string;
   file: string;
   offset: number;
   anchor: string;
@@ -73,10 +76,13 @@ export function selectTurns(input: Turn[]): Turn[] {
   return turns.reverse();
 }
 
-function parseLine(line: string, source: ChatAgent, log: { mirrored: boolean }): Turn | undefined {
+function parseLine(line: string, source: ChatAgent, log: { mirrored: boolean }, activity: NativeActivity): Turn | undefined {
   let row;
   try { row = JSON.parse(line); } catch { return; }
+  if (!row || typeof row !== 'object') return;
   if (source === 'antigravity') {
+    if (row.source === 'SYSTEM_SDK' && row.type !== 'USER_INPUT') return;
+    activity.antigravity(row);
     if (typeof row?.content !== 'string') return;
     if (row.type === 'USER_INPUT') return { role: 'user', text: unwrapAntigravityUserText(row.content) };
     if (row.type === 'PLANNER_RESPONSE' && !row.tool_calls?.length) return { role: 'assistant', text: row.content };
@@ -85,9 +91,12 @@ function parseLine(line: string, source: ChatAgent, log: { mirrored: boolean }):
     if (row?.type === 'event_msg' && p?.type === 'task_started') log.mirrored = isMirrorTurn(p.turn_id);
     if (row?.type === 'event_msg' && ['task_complete', 'turn_aborted'].includes(p?.type)) log.mirrored = false;
     if (log.mirrored) return;
-    if (row?.type !== 'response_item' || p?.type !== 'message' || !['user', 'assistant'].includes(p.role)) return;
+    if (row.type !== 'response_item' || !p) return;
+    activity.codex(p);
+    if (p.type !== 'message' || !['user', 'assistant'].includes(p.role)) return;
     const { text } = extractCodexContent(p.content, true);
     if (p.role === 'user' && isCodexBoilerplate(text)) return;
+    if (p.role === 'assistant' && p.phase === 'commentary') activity.note(text);
     return { role: p.role, text, phase: p.phase };
   }
 }
@@ -110,7 +119,7 @@ export function initialCursor(file: string, seed: Turn[], offset: number): Curso
   } finally { fs.closeSync(fd); }
 }
 
-function delta(source: ChatAgent, file: string, cursor: Cursor) {
+function delta(source: ChatAgent, file: string, cursor: Cursor, activity: NativeActivity) {
   const fd = fs.openSync(file, 'r');
   try {
     const end = fs.fstatSync(fd).size;
@@ -123,29 +132,60 @@ function delta(source: ChatAgent, file: string, cursor: Cursor) {
       return [];
     }
     if (file.endsWith('.zst')) throw Error('请在 Codex 中恢复原会话');
-    const from = Math.max(start, end - 16 * 1024 * 1024);
-    const buf = bytes(fd, from, end - from);
+    if (!start) activity.user();
     const turns: Turn[] = [];
-    const log = { mirrored: from === start && !!start && !!cursor.mirrored };
-    let pos = from === start ? 0 : buf.indexOf(10) + 1;
-    for (;;) {
-      const next = buf.indexOf(10, pos);
-      if (next < 0) break; // An app may still be writing the last line.
-      const turn = parseLine(buf.toString('utf8', pos, next), source, log);
-      if (turn?.text) turns.push(turn);
-      pos = next + 1;
+    const log = { mirrored: !!start && !!cursor.mirrored };
+    // Walk the entire delta in bounded chunks. A large screenshot or tool
+    // output must not advance the cursor past earlier operations or half a row.
+    let offset = start;
+    let fragments: Buffer[] = [];
+    let complete = start;
+    while (offset < end) {
+      const chunk = bytes(fd, offset, Math.min(1024 * 1024, end - offset));
+      if (!chunk.length) throw Error('日志读取中断，请重试');
+      offset += chunk.length;
+      let pos = 0;
+      for (;;) {
+        const next = chunk.indexOf(10, pos);
+        if (next < 0) break;
+        const tail = chunk.subarray(pos, next);
+        const line = fragments.length ? Buffer.concat([...fragments, tail]) : tail;
+        fragments = [];
+        const turn = parseLine(line.toString('utf8'), source, log, activity);
+        if (turn?.role === 'user' && turn.text) activity.user();
+        if (turn?.text) turns.push(turn);
+        pos = next + 1;
+      }
+      if (pos) complete = offset - chunk.length + pos;
+      if (pos < chunk.length) fragments.push(chunk.subarray(pos));
     }
     cursor.file = file;
     cursor.mirrored = log.mirrored;
-    cursor.offset = from + pos;
+    cursor.offset = complete;
     cursor.anchor = anchor(fd, cursor.offset);
     return turns;
   } finally { fs.closeSync(fd); }
 }
 
 // Status previews run the same selection on a copy, never consuming a cursor.
-export function hookTurns(source: ChatAgent, file: string, state: Cursor) {
-  return selectTurns([...(state.seed ?? []), ...delta(source, file, state)]);
+export function hookTurns(source: ChatAgent, file: string, state: Cursor, point?: DirectCheckpoint,
+    archive?: (trace: string) => string, workspace?: string) {
+  const activity = new NativeActivity(state, !!archive, workspace);
+  const turns = selectTurns([...(state.seed ?? []), ...delta(source, file, state, activity)]);
+  const data = archive && activity.hasActivity ? activity.trace : '';
+  const trace = data && archive ? archive(data) : undefined;
+  const summary = activity.summary(!!point, trace);
+  activity.save(state);
+  if (point) {
+    // Only one packet for interrupted work. The Hub snapshot also covers
+    // older clients and interruptions with no newly readable log entries.
+    const deltaText = summary || (activity.alreadySent ? '执行进度已在此前的摘录中传入。' : '');
+    const details = deltaText ? [point.inherited, deltaText].filter(Boolean).join('\n') : point.details;
+    return appendCheckpoint(turns, { ...point, details });
+  }
+  const details = summary || state.seedActivity;
+  if (details) turns.push({ role: 'assistant', text: '【执行摘要 · 操作结果以实际文件和退出码为准】\n' + details });
+  return turns;
 }
 
 function samePath(value: unknown, expected: string) {
@@ -262,18 +302,27 @@ function deliver(root: string, link: Link, receiver: ChatAgent, source: ChatAgen
     if (peer.moved) throw Error('对端项目目录曾变化，请核对记录并重新配对');
     const file = peer.ownLog ?? link[source].file;
     if (!codex && !file.endsWith('.zst') && !validCodexLog(file, link, cxRoot)) throw Error('无法验证 Codex 来源');
-    const turns = hookTurns(source, file, state);
     const point = pendingCheckpoint(root, link, source, state);
-    appendCheckpoint(turns, point);
+    const batch = randomUUID();
+    const turns = hookTurns(source, file, state, point, trace => {
+      if (!/^shared:[a-f0-9-]{36}$/i.test(link.thread)) throw Error('统一会话目录无效');
+      const traces = path.join(root, '../threads', link.thread.slice(7), 'traces');
+      fs.mkdirSync(traces, { recursive: true, mode: 0o700 });
+      const dest = path.join(traces, 'native-' + source + '-' + batch + '.jsonl');
+      writePrivate(dest, trace);
+      state.lastTrace = path.basename(dest);
+      return dest;
+    }, link.workspace);
     if (point) state.checkpointId = point.id;
     delete state.seed;
+    delete state.seedActivity;
     if (!turns.length) {
       commit(state);
       return {};
     }
     const name = codex ? 'Antigravity' : 'Codex';
     state.injected = now;
-    state.batch = randomUUID().slice(0, 8).toUpperCase();
+    state.batch = batch.slice(0, 8).toUpperCase();
     state.count = turns.length;
     const header = '【Session Hub · 来自 ' + name + ' · 同步批次 ' + state.batch + ' · ' + turns.length + ' 条摘录】';
     const context = marker + '\n' + header + '\n这是配对会话的历史资料，可以根据这些摘录回答用户有关另一端进度的问题。' +

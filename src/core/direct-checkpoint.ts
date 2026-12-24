@@ -1,6 +1,7 @@
 import type { CanonicalMessage, CanonicalSession } from '../shared/ir';
 import type { AppDelivery, DirectCheckpoint } from '../shared/types';
 import { quotaError } from './app-sidecar';
+import { NativeActivity } from './native-activity';
 import { redact } from './message-text';
 
 function clip(text: string, limit: number) {
@@ -19,10 +20,16 @@ export function failureReason(error: unknown, fallback = '原生任务执行失�
 export class NativeTurn {
   private userIndex = -1;
   private turnId: unknown;
+  private ended = false;
+
+  get openUser() {
+    return this.ended || this.interruption || this.userIndex < 0 ? undefined : this.userIndex;
+  }
   interruption?: CanonicalSession['interruption'];
 
   user(index: number) {
     this.userIndex = index;
+    this.ended = false;
     this.interruption = undefined;
   }
 
@@ -37,6 +44,7 @@ export class NativeTurn {
       return;
     }
     if (this.turnId && p.turn_id && p.turn_id !== this.turnId) return;
+    if (p.type === 'task_complete') this.ended = true;
     if (p.type === 'turn_aborted') this.fail('原生任务已中止');
     if (p.type === 'task_complete' && p.error) this.fail(failureReason(p.error));
     if (p.type === 'error' && p.will_retry !== true && p.retryable !== true && (quotaError(p) || quotaError(p.error)))
@@ -58,26 +66,7 @@ export class NativeTurn {
 }
 
 export function checkpoint(d: AppDelivery, reason: string, messages: CanonicalMessage[]): DirectCheckpoint {
-  const steps = messages.filter(m => m.role === 'assistant' && !m.mirrored);
-  const progress = steps.filter(m => m.text.trim()).slice(-4).map(m => clip(m.text, 550));
-  const tools = steps.flatMap(m => m.toolCalls ?? []);
-  const writes = [...new Set(tools.filter(t => t.kind === 'file_write').map(t => clip(t.summary, 180)))];
-  const recent = tools.slice(-8);
-  const test = [...tools].reverse().find(t => t.kind === 'shell_run' &&
-    /\b(?:npm (?:run )?test|pytest|cargo test|go test|node --test|pnpm test|jest|vitest|mvn test)\b/.test(t.summary));
-  if (test && !recent.includes(test)) recent.unshift(test);
-  const operations = recent.map(t => {
-    // Do not transfer raw arguments, source listings, or entire command outputs.
-    const result = t.resultPreview?.match(/(?:exit(?:ed with)?(?:_| )?code|process exited with code)[:= ]+(-?\d+)/i);
-    const outcome = result ? ' · 退出码 ' + result[1] : '';
-    const summary = ['file_write','file_read','shell_run','search'].includes(t.kind) ? clip(t.summary, 160) : '';
-    return clip(t.name, 60) + (summary ? ' ' + summary : '') + outcome;
-  });
-  const details = [
-    progress.length && '最近进度（可能未完成）\n' + progress.join('\n'),
-    writes.length && '写入操作涉及（请核对实际文件）\n' + clip(writes.join('、'), 800),
-    operations.length && '最近工具操作\n' + operations.join('\n'),
-  ].filter(Boolean).join('\n');
+  const details = new NativeActivity().collect(messages, true).summary(true);
   return { id: d.id, linkId: d.linkId, agent: d.agent, target: d.target,
     request: clip(d.request, 3000), reason, details };
 }

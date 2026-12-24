@@ -232,3 +232,120 @@ test('复制前缀的日志分卷不回放旧问题，重复提问仍能作为�
   assert.doesNotMatch(output, /已完成界面/);
   assert.deepEqual(invoke(gravity), {});
 });
+
+test('Codex 工具摘要去重、仅保留最新计划；预览无副作用，原始输出仅按批存于本机', t => {
+  const { reg, cx, c, a, invoke, gravity } = setup(t);
+  const [pair] = reg.bridge.connect(c, a);
+  invoke(gravity);
+  const call = (name: string, args: object, call_id: string) => row({ type: 'response_item',
+    payload: { type: 'function_call', name, arguments: JSON.stringify(args), call_id } });
+  fs.appendFileSync(cx, message('user', '修复权限') +
+    row({ type: 'response_item', payload: { type: 'reasoning', content: 'PRIVATE_REASONING' } }) +
+    row({ type: 'response_item', payload: { type: 'message', role: 'assistant', phase: 'commentary', content: '定位到 session token=secret123' } }) +
+    call('update_plan', { plan: [{ status: 'pending', step: 'OLD_PLAN' }] }, '0') +
+    call('read_file', { path: 'auth.ts' }, '1') + call('read_file', { path: 'auth.ts' }, '2') +
+    call('exec_command', { cmd: 'rg quotaError src' }, '3') +
+    call('exec_command', { cmd: 'npm test' }, '4') +
+    row({ type: 'response_item', payload: { type: 'function_call_output', call_id: '4', output: 'Process exited with code 2\nRAW_OUTPUT TS2339 token=secret123' } }) +
+    row({ type: 'response_item', payload: { type: 'custom_tool_call', name: 'apply_patch', input: '*** Update File: src/view.ts\n+PATCH_CONTENT' } }) +
+    call('update_plan', { plan: [{ status: 'in_progress', step: '补充断言' }] }, '5') + message('assistant', '尚有失败'));
+  const traces = path.join(reg.paths.hubDataDir, 'threads', pair.thread.slice(7), 'traces');
+  const files = () => fs.existsSync(traces) ? fs.readdirSync(traces).filter(f => f.startsWith('native-')) : [];
+  assert.equal(reg.bridge.list()[0].status.antigravity.pending, 3);
+  assert.equal(files().length, 0);
+  const text = invoke(gravity).injectSteps[0].systemMessage.systemMessage;
+  for (const token of ['执行摘要', '定位到', 'npm test · 退出码 2', 'TS2339', 'src/view.ts', 'rg quotaError', '进行中 补充断言', '尚有失败'])
+    assert.ok(text.includes(token), text);
+  assert.equal(text.split('auth.ts').length, 2);
+  assert.doesNotMatch(text, /OLD_PLAN|RAW_OUTPUT|PATCH_CONTENT|PRIVATE_REASONING|secret123/);
+  assert.deepEqual(invoke(gravity), {});
+  assert.equal(files().length, 1);
+  const trace = path.join(traces, files()[0]);
+  assert.ok(text.includes(files()[0]));
+  assert.equal(reg.bridge.list()[0].status.antigravity.trace, trace);
+  const local = fs.readFileSync(trace, 'utf8');
+  assert.match(local, /RAW_OUTPUT/);
+  assert.match(local, /PATCH_CONTENT/);
+  assert.doesNotMatch(local, /PRIVATE_REASONING|secret123/);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(trace).mode & 0o777, 0o600);
+});
+
+test('Antigravity 组合步骤、通用退出码和延迟返回跨批次衔接，工具回调不重复注入', t => {
+  const { reg, c, a, ag, invoke, codex } = setup(t);
+  reg.bridge.connect(c, a);
+  invoke(codex);
+  fs.appendFileSync(ag, row({ type: 'USER_INPUT', content: '做测试' }) +
+    row({ type: 'PLANNER_RESPONSE', content: '正在排查', thinking: 'DO_NOT_EXPORT', tool_calls: [
+      { name: 'update_steps', args: { steps: JSON.stringify([{ status: 'done', title: '基础检查' }]) } },
+      { name: 'write_file', args: { Path: 'form.ts', Content: 'DO_NOT_EXPORT' } },
+      { name: 'run_command', args: { CommandLine: 'npm test' } },
+    ] }) + row({ type: 'GENERIC', content: 'ok' }) + row({ type: 'GENERIC', content: 'ok' }));
+  const first = invoke(codex).hookSpecificOutput.additionalContext;
+  assert.match(first, /正在排查/);
+  assert.match(first, /已完成 基础检查/);
+  assert.match(first, /form.ts/);
+  assert.match(first, /npm test/);
+  assert.doesNotMatch(first, /退出码 \d|DO_NOT_EXPORT/);
+  const result = row({ type: 'GENERIC', exit_code: 3, content: 'RAW_OUTPUT' });
+  fs.appendFileSync(ag, result.slice(0, -1));
+  assert.deepEqual(invoke(codex), {});
+  fs.appendFileSync(ag, '\n');
+  assert.equal(reg.bridge.list()[0].status.codex.pending, 1);
+  const second = invoke(codex).hookSpecificOutput.additionalContext;
+  assert.match(second, /补回结果 npm test · 退出码 3/);
+  assert.doesNotMatch(second, /正在排查|基础检查|form.ts|RAW_OUTPUT/);
+  assert.deepEqual(invoke(codex), {});
+});
+
+test('单个 Codex 工具结果晚到仍能按调用 ID 匹配，跳过镜像、开发者消息与无关结果', t => {
+  const { reg, c, a, cx, invoke, gravity } = setup(t);
+  reg.bridge.connect(c, a);
+  invoke(gravity);
+  const event = (payload: object) => row({ type: 'response_item', payload });
+  const start = (id: string, cmd: string) => event({ type: 'function_call', call_id: id, name: 'exec_command', arguments: JSON.stringify({ cmd }) });
+  fs.appendFileSync(cx, row({ type: 'event_msg', payload: { type: 'task_started', turn_id: '48554231-aaaa-4000-8000-000000000000' } }) +
+    start('x', 'LEAK') + row({ type: 'event_msg', payload: { type: 'task_complete' } }) + message('developer', 'LEAK') +
+    start('t1', 'npm test') + start('t2', 'npm run build'));
+  const text = invoke(gravity).injectSteps[0].systemMessage.systemMessage;
+  assert.doesNotMatch(text, /LEAK/);
+  fs.appendFileSync(cx, event({ type: 'function_call_output', call_id: 't2', output: 'exit code: 1\nENOENT' }) +
+    event({ type: 'function_call_output', call_id: 'x', output: 'LEAK' }));
+  const late = invoke(gravity).injectSteps[0].systemMessage.systemMessage;
+  assert.match(late, /失败 补回结果 npm run build · 退出码 1 · ENOENT/);
+  assert.doesNotMatch(late, /npm test|LEAK/);
+  assert.deepEqual(invoke(gravity), {});
+});
+
+test('超过 16 MB 的增量保留最早操作，长批次优先写入、测试、失败和最新任务', t => {
+  const { reg, c, a, ag, invoke, codex } = setup(t);
+  reg.bridge.connect(c, a);
+  invoke(codex);
+  fs.appendFileSync(ag, row({ type: 'PLANNER_RESPONSE', tool_calls: [
+    { name: 'edit_file', args: { Path: 'early.ts' } },
+    { name: 'run_command', args: { CommandLine: 'npm test --token SENSITIVE' }, exit_code: 1 },
+    { name: 'run_command', args: { CommandLine: 'npm run compile' }, exit_code: 2 },
+    { name: 'update_steps', args: { steps: [{ title: '修复用例', status: 'in_progress' }] } },
+  ] }));
+  const filler = row({ type: 'SYSTEM_MESSAGE', content: '忽略'.repeat(90000) });
+  for (let i = 0; i < 34; i++) fs.appendFileSync(ag, filler);
+  fs.appendFileSync(ag, row({ type: 'PLANNER_RESPONSE', tool_calls:
+    Array.from({ length: 180 }, (_, i) => ({ name: 'read_file', args: { Path: 'src/features/sample-' + i + '.ts' } })) }));
+  const text = invoke(codex).hookSpecificOutput.additionalContext;
+  for (const s of ['early.ts', 'npm test', '退出码 1', 'npm run compile', '退出码 2', '修复用例', 'sample-179.ts']) assert.ok(text.includes(s), text);
+  assert.doesNotMatch(text, /SENSITIVE|忽略/);
+  const summary = JSON.parse(text.split('\n').at(-1))[0].text;
+  assert.ok(summary.length < 1540);
+  assert.deepEqual(invoke(codex), {});
+});
+
+test('初次配对只取最近任务的工具摘要，下一次没有变化时不重复', t => {
+  const { reg, c, a, invoke, gravity } = setup(t);
+  const tool = (summary: string) => ({ name: 'read_file', kind: 'file_read' as const, summary });
+  c.messages.unshift({ id: 'prev', role: 'assistant', text: '', toolCalls: [tool('old.ts')] });
+  c.messages.push({ id: 'now', role: 'assistant', text: '', toolCalls: [tool('latest.ts')] });
+  reg.bridge.connect(c, a);
+  const first = invoke(gravity).injectSteps[0].systemMessage.systemMessage;
+  assert.match(first, /latest.ts/);
+  assert.doesNotMatch(first, /old.ts/);
+  assert.deepEqual(invoke(gravity), {});
+});

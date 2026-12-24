@@ -1,47 +1,37 @@
 import type { CanonicalMessage, CanonicalToolCall, NormalizedToolKind } from '../shared/ir';
-import { redact } from '../core/message-text';
+import { focusText, readPlan, type PlanStep } from '../core/tool-summary';
+export { focusText, readPlan, type PlanStep };
 
-export interface PlanStep {
-  title: string;
-  status: 'done' | 'in_progress' | 'pending' | 'unknown';
-}
+export const staleProgressMs = 90_000;
 
-export function readPlan(tool: CanonicalToolCall): PlanStep[] | undefined {
-  if (tool.name !== 'update_steps' && tool.name !== 'update_plan') return;
-  let items = tool.name === 'update_steps' ? tool.args?.steps : tool.args?.plan;
-  // Antigravity serializes the array as JSON. Codex supplies structured arguments.
-  if (typeof items === 'string') {
-    try { items = JSON.parse(items); } catch { return; }
-  }
-  if (!Array.isArray(items)) return;
-  const steps: PlanStep[] = [];
-  for (const item of items) {
-    const title = item?.title ?? item?.step;
-    if (typeof title !== 'string' || !title.trim()) return;
-    const status = item.status;
-    steps.push({
-      title: redact(title.trim()),
-      status: status === 'completed' || status === 'done' ? 'done'
-        : status === 'in_progress' || status === 'pending' ? status : 'unknown',
-    });
-  }
-  return steps;
-}
-
-export function focusText(tool: CanonicalToolCall) {
-  const focus = tool.args?.focus;
-  return tool.name === 'update_focus' && typeof focus === 'string' ? redact(focus.trim()) : '';
-}
-
-const actions: Record<NormalizedToolKind, string> = {
+export const actions: Record<NormalizedToolKind, string> = {
   file_read: '查看文件', file_write: '编辑文件', shell_run: '运行命令',
   search: '搜索项目', web: '浏览网页', agent: '调用 Agent', other: '调用工具',
 };
 
 export function activityTitle(tools: CanonicalToolCall[]) {
+  const work = tools.filter(t => !['update_steps', 'update_plan', 'update_focus'].includes(t.name));
+  if (work.some(t => t.actions?.length || t.execution)) {
+    const counts = new Map<NormalizedToolKind, number>();
+    for (const tool of work) {
+      for (const action of tool.actions?.length ? tool.actions : [tool]) {
+        counts.set(action.kind, (counts.get(action.kind) ?? 0) + 1);
+      }
+    }
+    const parts: string[] = [];
+    for (const kind of ['file_read', 'search', 'shell_run', 'file_write', 'web', 'agent', 'other'] as const) {
+      const n = counts.get(kind);
+      if (!n) continue;
+      parts.push(kind === 'file_read' ? '读取文件 ' + n + ' 次' :
+        kind === 'search' ? '搜索 ' + n + ' 次' :
+        kind === 'shell_run' ? '运行 ' + n + ' 条命令' : actions[kind] + ' ' + n + ' 次');
+    }
+    const failed = work.filter(t => t.execution === 'failed').length;
+    if (failed) parts.push(failed + ' 项调用异常');
+    return parts.join(' · ');
+  }
   const labels = new Set<string>();
-  for (const tool of tools) {
-    if (['update_steps', 'update_plan', 'update_focus'].includes(tool.name)) continue;
+  for (const tool of work) {
     labels.add(actions[tool.kind] || actions.other);
   }
   return [...labels].join('、') || (tools.some(t => t.name !== 'update_focus') ? '更新任务清单' : '更新工作进度');

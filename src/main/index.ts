@@ -130,7 +130,7 @@ function registerIpcHandlers(): void {
     }
     return registry.chats.create(workspace, source ?? undefined);
   });
-  ipcMain.handle('hub:sync-chat', (_e, uid: string, offset: number) => registry.chats.sync(uid, offset));
+  ipcMain.handle('hub:sync-chat', (_e, uid: string, offset: number, revision?: number) => registry.chats.sync(uid, offset, revision));
   ipcMain.handle('hub:preview-chat', (_e, uid: string, agent: ChatAgent, text: string, desktop?: boolean) =>
     registry.chats.preview(uid, agent, text, desktop));
   ipcMain.handle('hub:direct-status', () => direct.status());

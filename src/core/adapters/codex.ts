@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { Decompress, decompress } from 'fzstd';
 import { attachResult, readToolCall } from '../tool-records';
+import { nativeActions } from '../native-live';
 import { NativeTurn } from '../direct-checkpoint';
 import {
   deriveTitle,
@@ -316,6 +317,7 @@ export class CodexAdapter implements AgentAdapter {
     let lastCompactSummary: string | undefined;
     let sourceUsage: CanonicalSession['sourceUsage'];
     const calls = new Map<string, CanonicalToolCall>();
+    let currentCall: CanonicalToolCall | undefined;
     const historyKeys = new Set<string>();
     let unreadable = 0;
     let unreadableLines = 0;
@@ -371,6 +373,15 @@ export class CodexAdapter implements AgentAdapter {
         if (type === 'event_msg' && payload.type === 'task_started') mirrored = isMirrorTurn(payload.turn_id);
         if (!summaryOnly && type === 'event_msg' && !mirrored) turn.codex(payload);
         if (type === 'event_msg' && payload.type === 'task_complete') mirrored = false;
+        if (type === 'event_msg' && ['task_started', 'task_complete', 'turn_aborted'].includes(String(payload.type))) currentCall = undefined;
+        if (!summaryOnly && !mirrored && type === 'event_msg' && payload.type === 'item_completed') {
+          const item = payload.item as { id?: string } | undefined;
+          const tool = (item?.id && calls.get(item.id)) || currentCall;
+          if (tool) {
+            const actions = nativeActions(item);
+            if (actions.length) (tool.actions ??= []).push(...actions);
+          }
+        }
         if (type === 'compacted') {
           wasCompacted = true;
           for (const m of recoverHistory(payload, seenMessageIds, historyKeys)) {
@@ -443,6 +454,8 @@ export class CodexAdapter implements AgentAdapter {
             }
           } else if (!summaryOnly && (pType === 'function_call' || pType === 'custom_tool_call')) {
             const tc = readToolCall(payload, filesTouched, commandsRun);
+            currentCall = tc;
+            tc.execution = 'pending';
             if (typeof payload.call_id === 'string') calls.set(payload.call_id, tc);
             const prev = messages[messages.length - 1];
             if (messages.length > lastCompactMsgIdx && prev?.role === 'assistant') {
@@ -459,7 +472,12 @@ export class CodexAdapter implements AgentAdapter {
             }
           } else if (!summaryOnly && (pType === 'function_call_output' || pType === 'custom_tool_call_output')) {
             const tool = typeof payload.call_id === 'string' && calls.get(payload.call_id);
-            if (tool) attachResult(tool, payload.output);
+            if (tool) {
+              attachResult(tool, payload.output);
+              tool.execution = tool.actions?.some(a => a.failed) || payload.is_error ||
+                /^(?:Process exited with code|exit code:) -?[1-9]/im.test(tool.resultPreview ?? '') ? 'failed' : 'completed';
+              if (currentCall === tool) currentCall = undefined;
+            }
           }
         } else if (type === 'event_msg' && payload.type === 'task_complete') {
           const lastMsg = typeof payload.last_agent_message === 'string' ? payload.last_agent_message : '';
@@ -537,7 +555,7 @@ export class CodexAdapter implements AgentAdapter {
         filesTouched: [...filesTouched],
         commandsRun: [...commandsRun],
         metadata: {
-          sourceFormat: 'codex-rollout-jsonl', latestLogBytes,
+          sourceFormat: 'codex-rollout-jsonl', latestLogBytes, openUser: turn.openUser,
           rolloutFileCount: filePaths.length - unreadable,
           unreadable,
           unreadableLines,

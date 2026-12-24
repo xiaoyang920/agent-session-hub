@@ -140,8 +140,8 @@ export function AppPairing({ session, overview, refresh, openThread, close }: Pr
 
       <p className="pair-lead">
         {pair
-          ? '原生 App 提问时，钩子自动将对端近期摘录与断点静默注入上下文，不代发用户消息，也不改写原会话文件。'
-          : '选定同一项目下的 Codex 与 Antigravity 原生会话，配对后可在 Hub 直接向两端发消息并自动共享上下文。'}
+          ? '提问时自动带上对端新增对话、执行摘要和已保存的断点。工具详情保存在本机，可按需读取。'
+          : '选定同一项目下的 Codex 与 Antigravity 原生会话，配对后可在 Hub 直接发消息。提问时会向对应模型传入对端的对话摘录、工具摘要与本机详情路径。'}
       </p>
 
       <div className="pair-grid">
@@ -170,6 +170,10 @@ export function AppPairing({ session, overview, refresh, openThread, close }: Pr
                 <code>{pair[agent].id.slice(-8)}</code>
               </div>
               <small className={state.error ? 'handoff-error' : ''}>{describe(state, agent)}</small>
+              {state.trace && <button className="subtle-btn" title={state.trace}
+                onClick={() => void window.sessionHub.revealInFolder(state.trace!)}>
+                <Folder size={13} />定位最近执行记录
+              </button>}
             </> : <select aria-label={chatNames[agent] + ' 原生会话'} disabled={busy || source.startsWith(agent + ':')}
                 value={selected[agent]} onChange={e => setSelected({ ...selected, [agent]: e.target.value })}>
                 <option value="">{options.length ? '选择同项目的对话' : '未找到可配对的对话'}</option>

@@ -660,7 +660,7 @@ html, body, #root {
   overflow-wrap: anywhere;
 }
 .tool-disclosure svg { flex: none; }
-.tool-disclosure[aria-expanded=true] svg { transform: rotate(90deg); }
+.tool-disclosure[aria-expanded=true] svg:last-child { transform: rotate(90deg); }
 .tool-disclosure:hover, .tool-disclosure[aria-expanded=true] { color: var(--text-primary); }
 
 .tool-expanded-list {
@@ -677,6 +677,20 @@ html, body, #root {
 }
 .tool-entry + .tool-entry { margin-top: 10px; }
 .tool-entry strong { margin-right: 10px; color: var(--text-primary); }
+.tool-state { margin-right: 10px; color: var(--text-secondary); }
+.tool-state.failed { color: #b45309; }
+.native-live {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.native-live svg, .native-live time { flex: none; }
+.native-live time { font-variant-numeric: tabular-nums; }
+.native-live .spin { color: var(--text-primary); }
 .tool-entry pre {
   font: inherit;
   white-space: pre-wrap;

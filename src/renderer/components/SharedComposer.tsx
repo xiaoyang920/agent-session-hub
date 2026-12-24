@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowUp, CircleAlert, Eye, ExternalLink, Pin, RefreshCw, RotateCcw, Square, X } from 'lucide-react';
+import { staleProgressMs } from '../chat-display';
 import { directPrompt, runLabels, type CanonicalSession, type ChatAgent } from '../../shared/ir';
 import type { AppLinkStatus, ChatUpdate, DirectModel, DirectStatus } from '../../shared/types';
 
@@ -69,6 +70,7 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
   const [snapshot, setSnapshot] = useState<ChatUpdate>();
   const [sending, setSending] = useState(false);
   const offset = useRef(shared.count);
+  const revision = useRef(shared.toolRevision ?? 0);
   const version = useRef(0);
   const alive = useRef(false);
   const running = snapshot?.running;
@@ -105,7 +107,7 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
     setError('');
     try {
       await window.sessionHub.saveConstraints(uid, rules);
-      const update = await window.sessionHub.syncChat(uid, offset.current);
+      const update = await window.sessionHub.syncChat(uid, offset.current, revision.current);
       apply(update);
       setRules(update.shared.constraints ?? '');
       setEditing(false);
@@ -115,6 +117,8 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
 
   function apply(update: ChatUpdate) {
     if (!alive.current || update.uid !== uid || update.offset !== offset.current) return;
+    if ((update.shared.toolRevision ?? 0) < revision.current) return;
+    revision.current = update.shared.toolRevision ?? 0;
     offset.current = update.shared.count;
     if (update.desktop) {
       setMode('desktop');
@@ -134,10 +138,10 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
       const current = version.current;
       let delay = 2500;
       try {
-        const update = await window.sessionHub.syncChat(uid, offset.current);
+        const update = await window.sessionHub.syncChat(uid, offset.current, revision.current);
         if (current === version.current && alive.current) {
           apply(update);
-          if (update.direct) delay = 850;
+          if (update.direct || update.live?.length) delay = 850;
           if (update.running) {
             setAgent(update.running.agent);
             delay = 500;
@@ -180,7 +184,7 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
       if (desktop) {
         const launched = await window.sessionHub.openDesktopChat(uid, agent, request);
         setOpenFailed(!launched);
-        const state = await window.sessionHub.syncChat(uid, offset.current);
+        const state = await window.sessionHub.syncChat(uid, offset.current, revision.current);
         version.current++;
         apply(state);
         setText('');
@@ -206,13 +210,17 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
     !binding ? (session.messageCount ? '首次连接时同步智能摘要和近期对话' : '在当前项目中开始对话') :
     behind ? '发送时同步 ' + behind + ' 条新消息' : '沿用当前会话';
 
+  const live = snapshot?.live?.find(item => item.agent === agent);
+  const active = live && Date.now() - live.updated < staleProgressMs;
+  const progress = active ? (live.tools ? '正在执行' : '处理中') : live ? '等待新进度' : undefined;
   const statusText = delivery
-    ? delivery.state === 'seen' ? '已收到 · 等待回复'
+    ? delivery.state === 'seen' ? progress ?? (delivery.issue ? '待核对' : '已收到 · 等待进度')
       : delivery.state === 'queued' ? '已排队 · 等待接收'
       : delivery.state === 'unknown' ? '待核对' : '投递中…'
-    : !connection ? '检测中…'
-    : ready ? (agent === 'codex' ? '可投递' : '已连接') : '未连接';
-  const statusTone = delivery ? 'warn' : !connection ? 'neutral' : ready ? 'ok' : 'error';
+    : progress ?? (!connection ? '检测中…'
+    : ready ? (agent === 'codex' ? '可投递' : '已连接') : '未连接');
+  const statusTone = delivery && delivery.state !== 'seen' ? 'warn' : active ? 'ok'
+    : delivery || live ? 'warn' : !connection ? 'neutral' : ready ? 'ok' : 'error';
 
   return <div className="composer-dock">
     <div className="composer-inner">
@@ -288,11 +296,11 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
       </div>}
 
       {delivery && <div className={delivery.issue ? 'chat-warning' : 'direct-wait'} role="status">
-        <span>{delivery.issue || '已发往原生 App，回复将自动同步。停止等待不会撤销投递或停止任务。'}</span>
+        <span>{delivery.issue || (live ? '进度自动更新。停止等待不会停止原生任务。' : '回复将自动同步。停止等待不会撤销投递或停止任务。')}</span>
         <button className="subtle-btn" onClick={async () => {
           try {
             await window.sessionHub.dismissDirect(uid, delivery.id);
-            apply(await window.sessionHub.syncChat(uid, offset.current));
+            apply(await window.sessionHub.syncChat(uid, offset.current, revision.current));
           } catch (e) { setError(String(e)); }
         }}>{delivery.state === 'seen' || !delivery.observed ? '保存断点并停止等待' : '停止等待'}</button>
       </div>}
@@ -303,7 +311,7 @@ export function SharedComposer({ session, available, pair, onPair, onUpdate }: P
         <button className="subtle-btn" onClick={async () => {
           try {
             await window.sessionHub.cancelDesktopChat(uid);
-            apply(await window.sessionHub.syncChat(uid, offset.current));
+            apply(await window.sessionHub.syncChat(uid, offset.current, revision.current));
           } catch (e) { setError(String(e)); }
         }}>停止等待</button>
       </div>}

@@ -35,7 +35,7 @@ import {
 import { MarkdownView } from './components/MarkdownView';
 import { SharedComposer, chatNames } from './components/SharedComposer';
 import { AppPairing, findPair, pairDetails, pairHealth, pairSummary } from './components/AppPairing';
-import { ChatTurn } from './components/MessageItem';
+import { ChatTurn, LiveProgress } from './components/MessageItem';
 import { displayPage } from './chat-display';
 import { NativeCopy } from './components/NativeCopy';
 
@@ -63,6 +63,7 @@ export function App() {
   const [session, setSession] = useState<CanonicalSession | null>(null);
   const [creating, setCreating] = useState(false);
   const [chatError, setChatError] = useState('');
+  const [live, setLive] = useState<ChatUpdate['live']>();
   const [delivery, setDelivery] = useState<ChatUpdate['direct']>();
   const [running, setRunning] = useState<ChatUpdate['running']>();
   const [loadingSession, setLoadingSession] = useState(false);
@@ -147,6 +148,7 @@ export function App() {
     setChatError('');
     setRunning(undefined);
     setDelivery(undefined);
+    setLive(undefined);
     setExtraInstruction('');
     setHandoffResult(null);
     setHandoffError(null);
@@ -210,19 +212,25 @@ export function App() {
 
   const updateChat = useCallback((update: ChatUpdate) => {
     const { messages, shared, uid } = update;
+    setLive(prev => JSON.stringify(prev) === JSON.stringify(update.live) ? prev : update.live);
     setDelivery(prev => prev?.id === update.direct?.id && prev?.state === update.direct?.state &&
-      prev?.issue === update.direct?.issue ? prev : update.direct);
+      prev?.observed === update.direct?.observed && prev?.issue === update.direct?.issue ? prev : update.direct);
     setRunning(prev => prev?.agent === update.running?.agent && prev?.preview === update.running?.preview && prev?.request === update.running?.request
       && prev?.tools === update.running?.tools && prev?.stopping === update.running?.stopping ? prev : update.running);
     setSession(prev => {
       if (!prev?.shared || prev.uid !== uid || prev.shared.count !== update.offset) return prev;
-      if (!messages.length && prev.shared.warning === shared.warning && prev.shared.selected === shared.selected && prev.shared.constraints === shared.constraints) return prev;
+      if (!messages.length && !update.toolUpdates?.length && prev.shared.warning === shared.warning && prev.shared.selected === shared.selected && prev.shared.constraints === shared.constraints) return prev;
+      const patches = new Map(update.toolUpdates?.map(m => [m.id, m.toolCalls]));
+      const merge = (list: typeof prev.messages) => [
+        ...(patches.size ? list.map(m => patches.has(m.id) ? { ...m, toolCalls: patches.get(m.id) } : m) : list),
+        ...messages,
+      ];
       const active = prev.activeContext;
       const first = !prev.messageCount && messages.find(m => m.role === 'user');
       return { ...prev, shared, title: first ? first.text.slice(0, 90) : prev.title,
-        messages: [...prev.messages, ...messages], messageCount: prev.messageCount + messages.length,
+        messages: merge(prev.messages), messageCount: prev.messageCount + messages.length,
         userMessageCount: prev.userMessageCount + messages.filter(m => m.role === 'user').length,
-        activeContext: { ...active, messages: [...active.messages, ...messages],
+        activeContext: { ...active, messages: merge(active.messages),
           charCount: active.charCount + messages.reduce((n, m) => n + m.text.length, 0) } };
     });
     if (messages.length) {
@@ -242,7 +250,7 @@ export function App() {
       const el = scrollRef.current;
       if (el) el.scrollTop = el.scrollHeight;
     }
-  }, [session?.messageCount, running, delivery, viewMode]);
+  }, [session?.messageCount, session?.shared?.toolRevision, live, running, delivery, viewMode]);
 
   const sidebarNodes = useMemo(
     () => (overview ? buildSidebarNodes(overview.sessions, overview.appLinks) : []),
@@ -714,6 +722,8 @@ export function App() {
                         <div className="chat-progress">{running.preview || '正在等待回复…'}</div>
                       </div>
                     </>}
+                    {session.shared && live?.map(item =>
+                      <LiveProgress key={item.agent + item.started} item={item} name={chatNames[item.agent]} />)}
                     <div ref={bottomRef} />
                   </>
                 )}

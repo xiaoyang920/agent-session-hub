@@ -5,6 +5,7 @@ import type { CanonicalMessage, CanonicalSession, CanonicalSessionSummary, ChatA
 import { deriveTitle, directPrompt } from '../shared/ir';
 import type { AppTransport } from './app-direct';
 import { validModel } from './app-sidecar';
+import { liveActivity, refreshTools } from './native-live';
 import { checkpoint } from './direct-checkpoint';
 import type { Link } from './native-hook';
 import type { AppDelivery, ChatUpdate, DirectCheckpoint } from '../shared/types';
@@ -30,6 +31,8 @@ interface Source {
   skipReply?: boolean;
   warning?: string;
   progressOrderChecked?: boolean;
+  toolsChecked?: boolean;
+  live?: ReturnType<typeof liveActivity>;
 }
 
 interface Thread {
@@ -398,6 +401,12 @@ export class SharedChats {
       if (!t.failure?.runId) delete t.failure;
     }
     t.sources = t.sources.filter(s => s.linkId !== linkId);
+    if (!t.sources.some(s => s.linkId)) {
+      for (const source of t.sources) {
+        delete source.live;
+        delete source.toolsChecked;
+      }
+    }
     this.save(t);
   }
 
@@ -496,11 +505,14 @@ export class SharedChats {
   }
 
   private interrupt(t: Thread, d: AppDelivery, reason: string, steps: CanonicalMessage[]) {
+    const source = t.sources.find(s => s.uid === d.agent + ':' + d.target);
+    if (source) delete source.live;
     const previous = t.checkpoint;
     const point = checkpoint(d, reason, steps);
     if (previous?.linkId === d.linkId && /^(继续|接着做|continue)[。.!！]?$/i.test(d.request.trim())) {
       point.request = previous.request;
-      point.details = [previous.details.slice(-1800), point.details].filter(Boolean).join('\n');
+      point.inherited = previous.details.slice(-1800);
+      point.details = [point.inherited, point.details].filter(Boolean).join('\n');
     }
     t.checkpoint = point;
     t.failure = { request: d.request, error: reason + '。已保存断点，可切换 Agent 继续。' };
@@ -642,7 +654,10 @@ export class SharedChats {
       const stamp = this.stamp(source.uid, source.file);
       // Recheck warnings saved by older builds even when the rollout is idle.
       const retryLegacy = source.uid.startsWith('codex:') && source.warning && !source.progressOrderChecked;
-      if (source.stamp === stamp && !retryLegacy) continue;
+      const paired = !!source.linkId || (source.uid === t.summary.shared.sourceUid && t.sources.some(s => s.linkId));
+      if (source.stamp === stamp && !retryLegacy && (!paired || source.toolsChecked)) continue;
+      delete source.live;
+      if (paired) source.toolsChecked = true;
       if (retryLegacy) source.progressOrderChecked = true;
       source.stamp = stamp;
       changed = true;
@@ -670,6 +685,10 @@ export class SharedChats {
         source.warning = name + ' 历史可能已改写，Hub 暂停导入这条会话，已保留原有记录。';
         continue;
       }
+      if (paired) {
+        const revision = (t.summary.shared.toolRevision ?? 0) + 1;
+        if (refreshTools(t.messages, native, source.count, revision)) t.summary.shared.toolRevision = revision;
+      }
       for (let index = source.count; index < native.messages.length; index++) {
         const m = native.messages[index];
         if (source.follow) {
@@ -691,7 +710,7 @@ export class SharedChats {
         }
         if (source.skipReply) continue;
         this.observeDelivery(t, source, m, index, native);
-        this.append(t, { ...m, authorAgent: native.agent, nativeOrigin: source.uid });
+        this.append(t, { ...m, authorAgent: native.agent, nativeOrigin: source.uid, nativeMessageId: m.id });
       }
       // A terminal event may arrive in a separate poll with zero new messages.
       const d = t.direct, stop = native.interruption;
@@ -700,6 +719,7 @@ export class SharedChats {
           native.messages[stop.userIndex]?.text.replace(/\r\n/g, '\n').trim() === d.prompt.replace(/\r\n/g, '\n').trim()) {
         this.interrupt(t, d, stop.reason, native.messages.slice(stop.userIndex + 1));
       }
+      if (paired && !source.skipReply) source.live = liveActivity(native, t.direct);
       source.count = native.messages.length;
       source.anchor = signature(native.messages, source.count);
       source.file = native.sourceFilePath;
@@ -730,14 +750,19 @@ export class SharedChats {
       commandsRun: base?.commandsRun ?? [] };
   }
 
-  sync(uid: string, offset: number): ChatUpdate {
+  sync(uid: string, offset: number, revision = 0): ChatUpdate {
     const t = this.read(uid);
     this.pull(t);
     if (!Number.isInteger(offset) || offset < 0 || offset > t.messages.length) throw new Error('请重新打开统一会话。');
     const direct = t.direct && { ...t.direct };
-    if (direct && !direct.issue && Date.now() - direct.created > (direct.state === 'seen' ? 300000 : 30000))
+    const live = t.sources.flatMap(s => s.live && !s.warning && Date.now() - s.live.updated < 300000 ? [s.live] : []);
+    const updated = live.find(s => s.agent === direct?.agent)?.updated ?? 0;
+    if (direct && !direct.issue && Date.now() - Math.max(direct.created, updated) > (direct.state === 'seen' ? 300000 : 30000))
       direct.issue = '尚未确认回复，请检查原生 App 的队列、授权或报错。不会自动重发。';
-    return { uid, offset, direct, checkpoint: t.checkpoint, shared: { ...t.summary.shared }, messages: t.messages.slice(offset),
+    const toolUpdates = (t.summary.shared.toolRevision ?? 0) > revision
+      ? t.messages.slice(0, offset).filter(m => (m.toolRevision ?? 0) > revision).map(({ id, toolCalls }) => ({ id, toolCalls }))
+      : undefined;
+    return { uid, offset, direct, live, toolUpdates, checkpoint: t.checkpoint, shared: { ...t.summary.shared }, messages: t.messages.slice(offset),
       desktop: t.desktop?.agent, running: this.jobs.get(uid)?.running, failure: t.failure };
   }
 

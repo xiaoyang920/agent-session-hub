@@ -94,10 +94,22 @@ export interface DirectCheckpoint {
   request: string;
   reason: string;
   details: string;
+  inherited?: string;
   git?: string;
 }
 
+export interface NativeLive {
+  agent: ChatAgent;
+  started: number;
+  updated: number;
+  tools: number;
+  pending: number;
+  action?: string;
+}
+
 export interface ChatUpdate {
+  live?: NativeLive[];
+  toolUpdates?: Pick<CanonicalMessage, 'id' | 'toolCalls'>[];
   direct?: AppDelivery;
   checkpoint?: DirectCheckpoint;
   desktop?: ChatAgent;
@@ -135,7 +147,7 @@ export interface AppLink {
 export interface AppLinkStatus extends AppLink {
   status: Record<ChatAgent, {
     seen?: string; injected?: string; error?: string; batch?: string; count?: number;
-    recorded?: boolean; replied?: boolean; pending?: number;
+    recorded?: boolean; replied?: boolean; pending?: number; trace?: string;
   }>;
 }
 
@@ -188,7 +200,7 @@ export interface SessionHubApi {
   unlinkApps: (id: string) => Promise<AppLinkStatus[]>;
   followSource: (thread: string, uid: string, enabled: boolean) => Promise<void>;
   createChat: (sourceUid?: string) => Promise<CanonicalSessionSummary | null>;
-  syncChat: (uid: string, offset: number) => Promise<ChatUpdate>;
+  syncChat: (uid: string, offset: number, toolRevision?: number) => Promise<ChatUpdate>;
   directStatus: () => Promise<DirectStatus>;
   directModels: (refresh?: boolean) => Promise<DirectModel[]>;
   installDirect: () => Promise<void>;

@@ -1,7 +1,7 @@
 import { redact } from './message-text';
 export { redact };
 import type { CanonicalToolCall } from '../shared/ir';
-import { classifyToolKind, summarizeToolArgs } from '../shared/ir';
+import { classifyToolKind, summarizeToolArgs } from './tool-summary';
 
 // Keep large tool logs out of Electron IPC, clipboard, and paginated MCP results.
 // Only the on-disk high-fidelity exporter reads these details.
