@@ -1,4 +1,5 @@
 import { unwrapAntigravityUserText } from '../message-text';
+import { NativeTurn } from '../direct-checkpoint';
 import { attachResult, redact } from '../tool-records';
 import fs from 'fs';
 import path from 'path';
@@ -266,6 +267,8 @@ export class AntigravityAdapter implements AgentAdapter {
     let lastCheckpointSummary: string | undefined;
     let lastCheckpointMsgIdx = 0;
 
+    const turn = new NativeTurn();
+    let pendingTools: CanonicalToolCall[] = [];
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       if (!line) continue;
@@ -281,7 +284,11 @@ export class AntigravityAdapter implements AgentAdapter {
       if (ts) updatedAt = ts;
 
       const type = obj.type;
-      if (type === 'TOOL_RESPONSE' || type === 'TOOL_RESULT') {
+      if (!summaryOnly) turn.antigravity(obj);
+      if (type === 'GENERIC' && pendingTools.length) {
+        const call = pendingTools.shift()!;
+        if (Number.isInteger(obj.exit_code) && call.kind === 'shell_run') attachResult(call, 'exit code: ' + obj.exit_code);
+      } else if (type === 'TOOL_RESPONSE' || type === 'TOOL_RESULT') {
         const id = obj.tool_call_id ?? obj.call_id;
         const call = typeof id === 'string' && calls.get(id);
         if (call) attachResult(call, obj.content ?? obj.result ?? obj.output);
@@ -297,6 +304,8 @@ export class AntigravityAdapter implements AgentAdapter {
         // The bridge and timeline separately filter synthetic notices.
         const text = unwrapAntigravityUserText(rawText, true);
         if (!text) continue;
+        turn.user(messages.length);
+        pendingTools = [];
         userCount++;
         if (!firstUserText) firstUserText = text;
         lastUserText = text;
@@ -339,6 +348,7 @@ export class AntigravityAdapter implements AgentAdapter {
           toolCalls.push(tc);
         }
 
+        pendingTools = toolCalls.slice();
         if (!text && toolCalls.length === 0) continue;
 
         if (!summaryOnly) {
@@ -401,6 +411,7 @@ export class AntigravityAdapter implements AgentAdapter {
       summary,
       session: {
         ...summary,
+        interruption: turn.interruption,
         irVersion: '1.0',
         messages,
         activeContext,

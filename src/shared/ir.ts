@@ -139,6 +139,8 @@ export interface ActiveContextWindow {
 }
 
 export interface CanonicalSession extends CanonicalSessionSummary {
+  /** Terminal native event, indexed into messages without adding a synthetic reply. */
+  interruption?: { userIndex: number; reason: string };
   irVersion: '1.0';
   /** Ordered normalized messages across full session history */
   messages: CanonicalMessage[];

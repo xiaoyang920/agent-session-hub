@@ -7,7 +7,6 @@ const api: SessionHubApi = {
   createNativeCopy: (request, version) => ipcRenderer.invoke('hub:create-native-copy', request, version),
   openNativeCopy: (target, id) => ipcRenderer.invoke('hub:open-native-copy', target, id),
   panelUrl: id => ipcRenderer.invoke('hub:panel-url', id),
-  setNativeSync: (id, enabled) => ipcRenderer.invoke('hub:native-sync', id, enabled),
   listAppLinks: () => ipcRenderer.invoke('hub:app-links'),
   linkApps: (cx, ag, thread) => ipcRenderer.invoke('hub:link-apps', cx, ag, thread),
   unlinkApps: id => ipcRenderer.invoke('hub:unlink-apps', id),

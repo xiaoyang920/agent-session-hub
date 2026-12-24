@@ -1,15 +1,16 @@
 import React, { useMemo, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, Copy, FileText } from 'lucide-react';
-import { runLabels, type CanonicalMessage } from '../../shared/ir';
+import { Check, ChevronRight, Circle, CircleCheck, CircleDashed, CircleHelp, Copy, FileText } from 'lucide-react';
+import { runLabels, type AgentId, type CanonicalMessage, type CanonicalToolCall } from '../../shared/ir';
+import { activityTitle, focusText, readPlan, type DisplayTurn, type PlanStep } from '../chat-display';
 import { MarkdownView } from './MarkdownView';
 
 interface MessageItemProps {
   msg: CanonicalMessage;
+  progress: boolean;
   onLinkClick: (href?: string) => void;
 }
 
-export const MessageItem = React.memo(function MessageItem({ msg, onLinkClick }: MessageItemProps) {
-  const [toolsOpen, setToolsOpen] = useState(false);
+const MessageItem = React.memo(function MessageItem({ msg, progress, onLinkClick }: MessageItemProps) {
   const [copied, setCopied] = useState(false);
 
   const parsedUser = useMemo(() => (msg.role === 'user' ? parseUserDisplay(msg.text) : null), [msg.role, msg.text]);
@@ -45,11 +46,10 @@ export const MessageItem = React.memo(function MessageItem({ msg, onLinkClick }:
     );
   }
 
-  const hasTools = Boolean(msg.toolCalls && msg.toolCalls.length > 0);
   const hasText = msg.text.trim().length > 0;
 
   return (
-    <div className="turn-item assistant-turn">
+    <div className={progress ? 'assistant-turn progress-note' : 'assistant-turn'}>
       {msg.run && <div className={'run-record ' + msg.run.status}>
         <div>
           <span>{runLabels[msg.run.status]}</span>
@@ -60,32 +60,6 @@ export const MessageItem = React.memo(function MessageItem({ msg, onLinkClick }:
         {msg.run.error && <div className="run-error">{msg.run.error}</div>}
         {msg.run.lastTest && <div>{msg.run.lastTest}</div>}
       </div>}
-      {hasTools && (
-        <>
-          <button className="tool-disclosure" onClick={() => setToolsOpen((v) => !v)}>
-            {toolsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            <span>{msg.toolCalls!.length} 项工具记录</span>
-          </button>
-          {toolsOpen && (
-            <div className="tool-expanded-list">
-              {msg.toolCalls!.map((tc, i) => (
-                <div key={i} className="tool-entry">
-                  <div className="tool-row" title={`${tc.name}: ${tc.summary}`}>
-                    <span className="tool-row-kind">[{tc.kind}]</span>
-                    {tc.name}: {tc.summary}
-                  </div>
-                  {tc.resultPreview && (
-                    <div className="tool-row-result" title={tc.resultPreview}>
-                      → {tc.resultPreview}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </>
-      )}
-
       {hasText && <MarkdownView content={msg.text} onLinkClick={onLinkClick} />}
 
       {hasText && (
@@ -141,4 +115,80 @@ function formatShortTime(iso: string): string {
     return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
   }
   return `${d.getMonth() + 1}/${d.getDate()} ${d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}`;
+}
+
+const statusLabels = { done: '已完成', in_progress: '进行中', pending: '待处理', unknown: '状态未知' };
+const statusIcons = { done: CircleCheck, in_progress: CircleDashed, pending: Circle, unknown: CircleHelp };
+
+function Plan({ steps }: { steps: PlanStep[] }) {
+  return (
+    <ol className="agent-plan" aria-label="任务清单">
+      {steps.map(({ title, status }, i) => {
+        const Icon = statusIcons[status];
+        return <li key={i} className={status}>
+          <Icon size={15} aria-label={statusLabels[status]} role="img" />
+          <span>{title}</span>
+        </li>;
+      })}
+    </ol>
+  );
+}
+
+function ToolDetail({ tool }: { tool: CanonicalToolCall }) {
+  const plan = readPlan(tool);
+  const detail = focusText(tool) || (plan?.length ? plan.map(s => statusLabels[s.status] + ' · ' + s.title).join('\n') : tool.summary);
+  return (
+    <li className="tool-entry">
+      <strong>{tool.name}</strong>
+      {detail && detail !== tool.name && <span>{detail}</span>}
+      {tool.resultPreview && <pre>{tool.resultPreview}</pre>}
+    </li>
+  );
+}
+
+function Activity({ tools, focus }: { tools: CanonicalToolCall[]; focus?: string }) {
+  const [open, setOpen] = useState(false);
+  const title = activityTitle(tools);
+  return (
+    <div className="tool-block">
+      <button className="tool-disclosure" aria-expanded={open} onClick={() => setOpen(v => !v)}
+        title={title + ' · ' + tools.length + ' 项记录'}>
+        <span>{focus || title}</span>
+        <ChevronRight size={14} aria-hidden="true" />
+      </button>
+      {open && <ol className="tool-expanded-list">
+        {tools.map((tool, i) => <ToolDetail key={i} tool={tool} />)}
+      </ol>}
+    </div>
+  );
+}
+
+interface ChatTurnProps {
+  turn: DisplayTurn;
+  agent: AgentId;
+  author?: string;
+  onLinkClick: MessageItemProps['onLinkClick'];
+}
+
+export function ChatTurn({ turn: { first, blocks, model }, agent, author, onLinkClick }: ChatTurnProps) {
+  if (!blocks.length) return null;
+  if (first.role === 'user') return <MessageItem msg={first} progress={false} onLinkClick={onLinkClick} />;
+  return (
+    <div className="turn-item assistant-turn-group">
+      {author && first.role === 'assistant' && (
+        <div className="agent-author">
+          <span className={'dot ' + agent} />
+          <span>{author}</span>
+          {model && !first.mirrored && <small className="reply-model" title="原生会话记录的模型">{model}</small>}
+        </div>
+      )}
+      {blocks.map((block, i) => block.type === 'message'
+        ? <MessageItem key={block.key} msg={block.message} progress={block.progress} onLinkClick={onLinkClick} />
+        : <React.Fragment key={block.key}>
+            {!!block.plan?.length && <Plan steps={block.plan} />}
+            <Activity tools={block.tools} focus={i === blocks.length - 1 ? block.focus : undefined} />
+          </React.Fragment>
+      )}
+    </div>
+  );
 }

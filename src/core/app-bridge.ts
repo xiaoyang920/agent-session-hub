@@ -5,9 +5,8 @@ import type { CanonicalSession, ChatAgent } from '../shared/ir';
 import type { AppLinkStatus } from '../shared/types';
 import { findExecutable, type PlatformPaths } from './paths';
 import { shellQuotePosix, shellQuoteWinCmd } from './launcher';
-import { hookTurns, initialCursor, selectTurns, writePrivate, type Cursor, type Link } from './native-hook';
+import { appendCheckpoint, hookTurns, initialCursor, selectTurns, writePrivate, type Cursor, type Link } from './native-hook';
 import { validId } from './app-sidecar';
-import { NativeSync } from './native-sync';
 import type { SharedChats } from './shared-chats';
 
 const key = 'agent-session-hub';
@@ -57,11 +56,9 @@ function receipt(agent: ChatAgent, file: string, batch?: string) {
 }
 
 export class AppBridge {
-  private native: NativeSync;
   private root: string;
   private index: string;
   constructor(private paths: PlatformPaths, private chats: SharedChats) {
-    this.native = new NativeSync(paths);
     this.root = path.join(paths.hubDataDir, 'bridge');
     this.index = path.join(this.root, 'links.json');
   }
@@ -90,11 +87,12 @@ export class AppBridge {
     if (cursor.moved || peer.moved) return;
     const file = peer.ownLog ?? link[source].file;
     const stat = fs.statSync(file);
-    const key = JSON.stringify([file, stat.size, stat.ctimeMs, cursor.file, cursor.offset, cursor.anchor, cursor.seed?.length]);
+    const point = this.chats.pendingCheckpoint(link, source, cursor.checkpointId);
+    const key = JSON.stringify([file, stat.size, stat.ctimeMs, cursor.file, cursor.offset, cursor.anchor, cursor.seed?.length, point?.id]);
     const id = link.id + agent;
     const last = this.previews.get(id);
     if (last?.key === key) return last.count;
-    const count = hookTurns(source, file, { ...cursor }).length;
+    const count = appendCheckpoint(hookTurns(source, file, { ...cursor }), point).length;
     this.previews.set(id, { key, count });
     return count;
   }
@@ -102,22 +100,19 @@ export class AppBridge {
   list(): AppLinkStatus[] {
     return this.links().map(link => {
       const { id, workspace, thread, codex, antigravity } = link;
-      const native = this.native.snapshot(link);
       const status = (agent: ChatAgent) => {
         try {
           const cursor: Cursor = JSON.parse(fs.readFileSync(path.join(this.root, id, agent + '.json'), 'utf8'));
           const { seen, injected, error, batch, count, ownLog } = cursor;
-          const source = agent === 'codex' ? 'antigravity' : 'codex';
           let pending: number | undefined;
           try {
-            pending = native ? hookTurns(source, link[source].file, cursor, native.context[agent] ?? []).length
-              : this.pending(link, agent, cursor);
+            pending = this.pending(link, agent, cursor);
           } catch { /* A moving log is not proof of an empty queue. */ }
           const log = agent === 'codex' ? ownLog ?? codex.file : antigravity.file;
           return { seen, injected, error, batch, count, pending, ...receipt(agent, log, batch) };
         } catch { return { error: '本地同步状态不可读，请重新配对' }; }
       };
-      return { id, workspace, thread, nativeSync: native?.status, codex: { id: codex.id, title: codex.title },
+      return { id, workspace, thread, codex: { id: codex.id, title: codex.title },
         antigravity: { id: antigravity.id, title: antigravity.title },
         status: { codex: status('codex'), antigravity: status('antigravity') } };
     });
@@ -134,22 +129,6 @@ export class AppBridge {
       const dest = path.join(this.root, name);
       if (readOptional(dest) !== code) writePrivate(dest, code);
     }
-  }
-
-  private stillPaired = (link: Link) => JSON.stringify(this.linkForPanel(link.id)) === JSON.stringify(link);
-
-  async setNativeSync(id: string, enabled: boolean) {
-    const link = this.linkForPanel(id);
-    if (!link || typeof enabled !== 'boolean' || process.platform !== 'darwin') throw Error('请选择 Mac 上已配对的会话。');
-    if (enabled) {
-      this.installScripts();
-      await this.native.enable(link, () => this.stillPaired(link));
-    } else this.native.disable(link);
-    return this.list();
-  }
-
-  pollNativeSync() {
-    return this.native.tick(this.links(), this.stillPaired);
   }
 
   // Merge only our exact handlers. Preserve unrelated hooks and restore the

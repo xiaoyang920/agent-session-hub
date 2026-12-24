@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { Decompress, decompress } from 'fzstd';
 import { attachResult, readToolCall } from '../tool-records';
+import { NativeTurn } from '../direct-checkpoint';
 import {
   deriveTitle,
   type ActiveContextWindow,
@@ -319,6 +320,7 @@ export class CodexAdapter implements AgentAdapter {
     let unreadable = 0;
     let unreadableLines = 0;
 
+    const turn = new NativeTurn();
     for (const filePath of filePaths) {
       let stat: fs.Stats;
       let raw: Buffer;
@@ -367,6 +369,7 @@ export class CodexAdapter implements AgentAdapter {
         if (!payload || typeof payload !== 'object') continue;
 
         if (type === 'event_msg' && payload.type === 'task_started') mirrored = isMirrorTurn(payload.turn_id);
+        if (!summaryOnly && type === 'event_msg' && !mirrored) turn.codex(payload);
         if (type === 'event_msg' && payload.type === 'task_complete') mirrored = false;
         if (type === 'compacted') {
           wasCompacted = true;
@@ -419,6 +422,7 @@ export class CodexAdapter implements AgentAdapter {
             if (text) historyKeys.add(historyKey(role, text));
 
             if (role === 'user') {
+              if (!mirrored) turn.user(messages.length);
               userCount++;
               if (!firstRealUserText && text) firstRealUserText = text;
               if (text) lastUserText = text;
@@ -525,6 +529,7 @@ export class CodexAdapter implements AgentAdapter {
       summary,
       session: {
         ...summary,
+        interruption: turn.interruption,
         irVersion: '1.0',
         messages,
         activeContext,

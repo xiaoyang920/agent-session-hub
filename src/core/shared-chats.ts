@@ -5,8 +5,9 @@ import type { CanonicalMessage, CanonicalSession, CanonicalSessionSummary, ChatA
 import { deriveTitle, directPrompt } from '../shared/ir';
 import type { AppTransport } from './app-direct';
 import { validModel } from './app-sidecar';
+import { checkpoint } from './direct-checkpoint';
 import type { Link } from './native-hook';
-import type { AppDelivery, ChatUpdate } from '../shared/types';
+import type { AppDelivery, ChatUpdate, DirectCheckpoint } from '../shared/types';
 import { buildHandoffPrompt } from '../shared/handoff';
 import { redact } from './message-text';
 import { HubStore } from './store';
@@ -41,6 +42,7 @@ interface Thread {
   pendingRun?: { id: string; agent: ChatAgent; pid: number };
   desktop?: DesktopTicket;
   direct?: AppDelivery;
+  checkpoint?: DirectCheckpoint;
   failure?: ChatUpdate['failure'];
 }
 
@@ -391,6 +393,10 @@ export class SharedChats {
   unlinkApps(thread: string, linkId: string) {
     const t = this.read(thread);
     if (t.direct?.linkId === linkId) this.dismissDelivery(t);
+    if (t.checkpoint?.linkId === linkId) {
+      delete t.checkpoint;
+      if (!t.failure?.runId) delete t.failure;
+    }
     t.sources = t.sources.filter(s => s.linkId !== linkId);
     this.save(t);
   }
@@ -467,11 +473,15 @@ export class SharedChats {
     delete t.failure;
     try { this.save(t); } catch (e) { this.cache.delete(uid); throw e; }
     // A crash after this point is ambiguous. Never replay a saved ticket.
-    const settle = (status: 'accepted' | 'unknown' | 'rejected') => {
+    const settle = (status: Awaited<ReturnType<AppTransport>>) => {
       const current = this.read(uid);
       const d = current.direct;
-      if (!d || d.id !== ticket.id || d.state !== 'sending') return;
-      if (status === 'rejected') {
+      if (!d || d.id !== ticket.id) return;
+      if (status === 'quota' && (d.state === 'sending' || d.state === 'seen')) {
+        const steps = d.state === 'seen' ? this.deliverySteps(current, d) : [];
+        this.interrupt(current, d, '模型额度已耗尽', steps);
+      } else if (d.state !== 'sending') return;
+      else if (status === 'rejected') {
         current.failure = { request, error: '投递未开始，请检查 App 直连组件。' };
         delete current.direct;
       } else {
@@ -485,9 +495,39 @@ export class SharedChats {
     return this.sync(uid, offset);
   }
 
-  private observeDelivery(t: Thread, source: Source, m: CanonicalMessage) {
+  private interrupt(t: Thread, d: AppDelivery, reason: string, steps: CanonicalMessage[]) {
+    const previous = t.checkpoint;
+    const point = checkpoint(d, reason, steps);
+    if (previous?.linkId === d.linkId && /^(继续|接着做|continue)[。.!！]?$/i.test(d.request.trim())) {
+      point.request = previous.request;
+      point.details = [previous.details.slice(-1800), point.details].filter(Boolean).join('\n');
+    }
+    t.checkpoint = point;
+    t.failure = { request: d.request, error: reason + '。已保存断点，可切换 Agent 继续。' };
+    delete t.direct;
+    const { uid, workspacePath } = t.summary;
+    // Never hold the poll loop or delay unlocking the composer for Git.
+    if (workspacePath) void gitStatus(workspacePath).then(files => {
+      if (!files) return;
+      const current = this.read(uid);
+      if (current.checkpoint?.id !== d.id) return;
+      current.checkpoint.git = files.slice(0, 40).join('\n').slice(0, 1000) || '干净';
+      this.save(current);
+    }).catch(() => { /* A missing checkout must not invalidate the saved turn. */ });
+  }
+
+  private observeDelivery(t: Thread, source: Source, m: CanonicalMessage, index: number, native: CanonicalSession) {
     const d = t.direct;
-    if (!d || source.uid !== d.agent + ':' + d.target || m.mirrored || syntheticNotice(m)) return;
+    if (m.mirrored || syntheticNotice(m)) return;
+    const final = m.role === 'assistant' && m.text.trim() && m.phase !== 'commentary' && !m.toolCalls?.length;
+    if (!d || source.uid !== d.agent + ':' + d.target) {
+      const point = t.checkpoint;
+      if (point && source.uid === point.agent + ':' + point.target && (final || m.role === 'user')) {
+        delete t.checkpoint;
+        if (!d && !t.failure?.runId) delete t.failure;
+      }
+      return;
+    }
     if (m.role === 'user') {
       if (d.state === 'seen') {
         d.state = 'unknown';
@@ -495,11 +535,12 @@ export class SharedChats {
       } else if (!d.observed && m.text.replace(/\r\n/g, '\n').trim() === d.prompt.replace(/\r\n/g, '\n').trim()) {
         d.state = 'seen';
         d.observed = true;
+        d.userIndex = index;
         delete d.issue;
       }
-    } else if (d.state === 'seen' && m.role === 'assistant' && m.text.trim() &&
-        m.phase !== 'commentary' && !m.toolCalls?.length) {
+    } else if (d.state === 'seen' && final && !(native.interruption && native.interruption.userIndex === d.userIndex)) {
       delete t.direct;
+      delete t.checkpoint;
     }
   }
 
@@ -509,16 +550,36 @@ export class SharedChats {
     delete t.direct;
   }
 
+  private deliverySteps(t: Thread, d: AppDelivery) {
+    const source = t.sources.find(s => s.uid === d.agent + ':' + d.target);
+    if (!source || source.warning || d.userIndex === undefined) return [];
+    const native = this.readNative(source.uid, source.file);
+    return native && native.uid === source.uid && source.anchor === signature(native.messages, source.count)
+      ? native.messages.slice(d.userIndex + 1, source.count) : [];
+  }
+
   dismissDirect(uid: string, id: string) {
     const t = this.read(uid);
-    if (t.direct && t.direct.id === id) {
-      this.dismissDelivery(t);
+    this.pull(t);
+    const d = t.direct;
+    if (d && d.id === id) {
+      if (d.state === 'seen' || !d.observed) {
+        this.interrupt(t, d, '已停止等待，原生 App 仍可能执行', this.deliverySteps(t, d));
+      } else this.dismissDelivery(t);
       this.save(t);
     }
   }
 
   activeDirect(uid: string) {
     return this.read(uid).direct;
+  }
+
+  pendingCheckpoint(link: Link, source: ChatAgent, consumed?: string) {
+    const t = this.read(link.thread);
+    const point = t.checkpoint;
+    if (point?.linkId !== link.id || point.agent !== source || point.target !== link[source].id ||
+        point.id === consumed || t.sources.some(s => s.uid === source + ':' + point.target && s.warning)) return;
+    return point;
   }
 
   prepareDesktop(uid: string, agent: ChatAgent, input: string) {
@@ -609,7 +670,8 @@ export class SharedChats {
         source.warning = name + ' 历史可能已改写，Hub 暂停导入这条会话，已保留原有记录。';
         continue;
       }
-      for (const m of native.messages.slice(source.count)) {
+      for (let index = source.count; index < native.messages.length; index++) {
+        const m = native.messages[index];
         if (source.follow) {
           this.appendFollowed(t, native, m);
           continue;
@@ -628,8 +690,15 @@ export class SharedChats {
           source.skipReply = m.text.includes(marker + t.summary.nativeId + ']');
         }
         if (source.skipReply) continue;
-        this.observeDelivery(t, source, m);
+        this.observeDelivery(t, source, m, index, native);
         this.append(t, { ...m, authorAgent: native.agent, nativeOrigin: source.uid });
+      }
+      // A terminal event may arrive in a separate poll with zero new messages.
+      const d = t.direct, stop = native.interruption;
+      if (d?.state === 'seen' && source.uid === d.agent + ':' + d.target && stop &&
+          (d.userIndex === undefined || d.userIndex === stop.userIndex) &&
+          native.messages[stop.userIndex]?.text.replace(/\r\n/g, '\n').trim() === d.prompt.replace(/\r\n/g, '\n').trim()) {
+        this.interrupt(t, d, stop.reason, native.messages.slice(stop.userIndex + 1));
       }
       source.count = native.messages.length;
       source.anchor = signature(native.messages, source.count);
@@ -668,7 +737,7 @@ export class SharedChats {
     const direct = t.direct && { ...t.direct };
     if (direct && !direct.issue && Date.now() - direct.created > (direct.state === 'seen' ? 300000 : 30000))
       direct.issue = '尚未确认回复，请检查原生 App 的队列、授权或报错。不会自动重发。';
-    return { uid, offset, direct, shared: { ...t.summary.shared }, messages: t.messages.slice(offset),
+    return { uid, offset, direct, checkpoint: t.checkpoint, shared: { ...t.summary.shared }, messages: t.messages.slice(offset),
       desktop: t.desktop?.agent, running: this.jobs.get(uid)?.running, failure: t.failure };
   }
 

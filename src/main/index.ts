@@ -97,7 +97,6 @@ function registerIpcHandlers(): void {
     await startPanel();
     return panel.url(id);
   });
-  ipcMain.handle('hub:native-sync', (_e, id: string, enabled: boolean) => registry.bridge.setNativeSync(id, enabled));
   ipcMain.handle('hub:app-links', () => registry.bridge.list());
   ipcMain.handle('hub:link-apps', (_e, cx: string, ag: string, thread?: string) => registry.linkApps(cx, ag, thread));
   ipcMain.handle('hub:unlink-apps', (_e, id: string) => {
@@ -276,12 +275,6 @@ app.whenReady().then(async () => {
     void shell.openExternal(url);
   });
   await initSqliteFallback();
-  if (process.platform === 'darwin') {
-    const timer = setInterval(() => {
-      void registry.bridge.pollNativeSync().catch(() => console.warn('原会话同步暂停，请检查配对状态。'));
-    }, 4000);
-    app.once('before-quit', () => clearInterval(timer));
-  }
   try { registry.bridge.upgradeHooks(); }
   catch { console.warn('本地钩子更新失败，请检查 Hub 数据目录的访问权限。'); }
   if (registry.bridge.list().length) await startPanel();

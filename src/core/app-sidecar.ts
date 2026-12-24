@@ -10,6 +10,12 @@ import type { AppDelivery } from '../shared/types';
 export const component = 'agent-session-hub-direct';
 export const ttl = 12000;
 export const modelProtocol = 'models-v1';
+// Only apply this to native error fields, never ordinary chat or tool output.
+export function quotaError(error: unknown) {
+  const e = error as { message?: unknown; code?: unknown; codex_error_info?: unknown; status?: unknown };
+  const text = typeof error === 'string' ? error : [e?.message, e?.code, e?.codex_error_info, e?.status].filter(v => typeof v === 'string').join(' ');
+  return /usage[_ -]limit[_ -]exceeded|hit (?:your|the) usage limit|quota.{0,40}(?:exhausted|exceeded|reached|depleted)|(?:insufficient|exhausted|out of) quota|resource_exhausted|额度.{0,6}(?:用尽|耗尽|不足|用完)|超出.{0,6}配额/i.test(text);
+}
 export function validModel(value: unknown): value is string {
   return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value);
 }
@@ -60,10 +66,13 @@ export function startSidecar(home: string) {
         if ((kind === modelProtocol) !== !!d.model) throw Error('投递协议与模型选择不匹配');
         const args = ['send-message', '--as-user', ...(d.model ? ['--model=' + d.model] : []), d.target, d.prompt];
         execFile('agentapi', args,
-          { timeout: 15000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
-            if (err) return finish('unknown');
-            try { finish(JSON.parse(stdout).error ? 'unknown' : 'accepted'); }
-            catch { finish('unknown'); }
+          { timeout: 15000, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+            if (err && quotaError(stderr)) return finish('quota');
+            try {
+              const error = JSON.parse(stdout).error;
+              if (quotaError(error)) return finish('quota');
+              finish(err || error ? 'unknown' : 'accepted');
+            } catch { finish('unknown'); }
           });
       } catch { finish('rejected'); }
       finally { fs.rmSync(base + '.claimed', { force: true }); }

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { setTimeout as wait } from 'node:timers/promises';
 import { chatExecutable } from './chat-runner';
-import { component, modelProtocol, ttl, validId, validModel } from './app-sidecar';
+import { component, modelProtocol, quotaError, ttl, validId, validModel } from './app-sidecar';
 import { writePrivate } from './native-hook';
 import { findExecutable, type PlatformPaths } from './paths';
 import type { AppDelivery, DirectModel, DirectStatus } from '../shared/types';
@@ -18,7 +18,7 @@ export function parseModels(stdout: string): DirectModel[] {
   return [...models.values()];
 }
 
-export type AppTransport = (d: AppDelivery) => Promise<'accepted' | 'unknown' | 'rejected'>;
+export type AppTransport = (d: AppDelivery) => Promise<'accepted' | 'unknown' | 'rejected' | 'quota'>;
 
 export class AppDirect {
   private readonly folder: string;
@@ -94,8 +94,9 @@ export class AppDirect {
       return new Promise(resolve => {
         // A queue acknowledgement is not a reply. The desktop thread must consume it.
         execFile(bin, ['queue', '--thread', d.target, '--message=' + d.prompt],
-          { timeout: 15000, windowsHide: true }, (err) => {
+          { timeout: 15000, windowsHide: true }, (err, _stdout, stderr) => {
             if (err && ['ENOENT', 'EACCES', 'E2BIG'].includes(String(err.code))) return resolve('rejected');
+            if (err && quotaError(stderr)) return resolve('quota');
             resolve(!err ? 'accepted' : 'unknown');
           });
       });
@@ -112,7 +113,7 @@ export class AppDirect {
       if (fs.existsSync(result)) {
         const state = fs.readFileSync(result, 'utf8');
         fs.rmSync(result, { force: true });
-        return state === 'accepted' || state === 'rejected' ? state : 'unknown';
+        return state === 'accepted' || state === 'rejected' || state === 'quota' ? state : 'unknown';
       }
       if (Date.now() - d.created > ttl) {
         try { fs.unlinkSync(request); return 'rejected'; }

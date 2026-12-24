@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import test, { type TestContext } from 'node:test';
@@ -39,8 +39,75 @@ function setup(t: TestContext) {
   const uid = reg.chats.create(home, a).uid;
   const [pair] = reg.bridge.connect(c,a,uid);
   const link = reg.bridge.directLink(uid, pair.id, 'codex');
-  return { home, reg, chats: reg.chats, uid, cx, ag, link, direct: new AppDirect(reg.paths) };
+  const bridge = path.join(reg.paths.hubDataDir, 'bridge');
+  function hook(to: 'codex' | 'antigravity') {
+    const input = to === 'codex' ? {hook_event_name:'UserPromptSubmit', session_id:cxId, cwd:home, transcript_path:cx} :
+      {hookEventName:'PreInvocation', conversationId:agId, workspacePaths:[home], transcriptPath:ag, invocationNum:0};
+    return execFileSync(process.execPath,[path.join(bridge,'native-hook.js')],{input:JSON.stringify(input),encoding:'utf8'});
+  }
+  return { home, reg, chats: reg.chats, uid, cx, ag, link, direct: new AppDirect(reg.paths), bridge, hook };
 }
+
+const accept = async () => 'accepted' as const;
+const event = (type: string, data: object) => line({ type:'event_msg', payload:{type,...data} });
+
+test('额度耗尽后跨 App 接力，重启保留且钩子只传一次', async t => {
+  const { home, chats, uid, cx, ag, link, hook } = setup(t);
+  execFileSync('git',['init','-q'],{cwd:home});
+  fs.writeFileSync(path.join(home,'pending.txt'),'work');
+  const turn_id=randomUUID();
+  chats.sendDirect(link,'codex','补齐登录测试',0,accept);
+  fs.appendFileSync(cx,event('task_started',{turn_id})+cxRow('user','补齐登录测试')+
+    cxRow('assistant','已定位问题 token=SECRET','commentary')+
+    line({type:'response_item',payload:{type:'custom_tool_call',name:'apply_patch',input:'*** Update File: src/login.ts\n+RAW_PATCH'}})+
+    line({type:'response_item',payload:{type:'function_call',call_id:'1',name:'exec_command',arguments:'{"cmd":"npm test"}'}})+
+    line({type:'response_item',payload:{type:'function_call_output',call_id:'1',output:'RAW_OUTPUT quota exceeded, exit code: 1'}})+
+    event('task_complete',{turn_id:randomUUID(),error:'quota exceeded'}));
+  assert.equal(chats.sync(uid,0).direct?.state,'seen');
+  fs.appendFileSync(cx,event('task_complete',{turn_id,last_agent_message:null,error:{codex_error_info:'usage_limit_exceeded'}}));
+  const interrupted=chats.sync(uid,0);
+  assert.equal(interrupted.direct,undefined);
+  assert.match(interrupted.failure!.error,/额度/);
+  for(let i=0;i<40&&!chats.sync(uid,0).checkpoint?.git;i++) await wait(25);
+  const reopened=registry(home).chats;
+  const ticket=reopened.sendDirect(link,'antigravity','继续',0,accept).direct!;
+  assert.equal(ticket.prompt,'继续');
+  const text=JSON.parse(hook('antigravity')).injectSteps[0].systemMessage.systemMessage;
+  for(const token of ['补齐登录测试','已定位问题','额度','src/login.ts','npm test','退出码 1','pending.txt']) assert.ok(text.includes(token),text);
+  assert.equal(text.split('补齐登录测试').length,2);
+  assert.doesNotMatch(text,/SECRET|RAW_PATCH|RAW_OUTPUT/);
+  assert.deepEqual(JSON.parse(hook('antigravity')),{});
+  fs.appendFileSync(ag,agRow('USER_INPUT','继续')+agRow('PLANNER_RESPONSE','已完成'));
+  assert.equal(reopened.sync(uid,0).checkpoint,undefined);
+});
+
+test('Antigravity 中断后交给 Codex，忽略工具错误和内部推理', t => {
+  const { chats,uid,cx,ag,link,hook }=setup(t);
+  chats.sendDirect(link,'antigravity','修改表单',0,accept);
+  fs.appendFileSync(ag,agRow('USER_INPUT','修改表单')+line({type:'PLANNER_RESPONSE',content:'正在改表单',thinking:'PRIVATE',
+    tool_calls:[{name:'replace_file_content',args:{TargetFile:'form.ts'}},{name:'run_command',args:{CommandLine:'npm test'}}]})+
+    agRow('GENERIC','updated')+line({type:'GENERIC',exit_code:2,content:'quota exceeded'})+
+    line({type:'ERROR',retryable:true,content:'retrying'}));
+  assert.equal(chats.sync(uid,0).direct?.state,'seen');
+  fs.appendFileSync(ag,agRow('ERROR','quota exceeded'));
+  assert.equal(chats.sync(uid,0).direct,undefined);
+  chats.sendDirect(link,'codex','继续',0,accept);
+  const text=JSON.parse(hook('codex')).hookSpecificOutput.additionalContext;
+  assert.match(text,/修改表单[\s\S]*额度[\s\S]*正在改表单[\s\S]*form.ts[\s\S]*退出码 2/);
+  assert.doesNotMatch(text,/PRIVATE/);
+  fs.appendFileSync(cx,cxRow('user','继续')+cxRow('assistant','完成','final_answer'));
+  assert.equal(chats.sync(uid,0).direct,undefined);
+});
+
+test('原生端无结束事件时可手动保留进度，晚到的最终回答清理断点', t => {
+  const {chats,uid,cx,link}=setup(t);
+  const ticket=chats.sendDirect(link,'codex','跑测试',0,accept).direct!;
+  fs.appendFileSync(cx,cxRow('user','跑测试')+cxRow('assistant','执行了一半','commentary'));
+  chats.dismissDirect(uid,ticket.id);
+  assert.match(chats.sync(uid,0).checkpoint!.details,/执行了一半/);
+  fs.appendFileSync(cx,cxRow('assistant','已完成','final_answer'));
+  assert.equal(chats.sync(uid,0).checkpoint,undefined);
+});
 
 test('App 直连只发到选定原会话，程序重启后只核对新增记录，进度和对端回复不能误报成功', async t => {
   const { home, reg, chats, uid, cx, ag, link } = setup(t);
@@ -193,6 +260,11 @@ test('安装的 Sidecar 调用 agentapi --as-user，模型参数与原文和约�
   const reply=chats.sync(uid,0);
   assert.equal(reply.direct,undefined);
   assert.equal(reply.messages.at(-1)?.model,'actual-model');
+  fs.writeFileSync(path.join(home,'agentapi'),"#!/usr/bin/env node\nconsole.log(JSON.stringify({error:{code:'RESOURCE_EXHAUSTED'}}))");
+  chats.sendDirect(link,'antigravity','请求被限额',0,direct.dispatch);
+  for(let i=0;i<60&&chats.activeDirect(uid);i++) await wait(50);
+  assert.equal(chats.sync(uid,0).checkpoint?.request,'请求被限额');
+  assert.equal(chats.activeDirect(uid),undefined);
 });
 
 test('Codex 入队传入原 ID 和单个多行参数，不启动 exec 或新会话', {skip:process.platform==='win32'}, async t => {

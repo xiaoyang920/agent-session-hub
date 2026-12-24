@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ChatAgent, CanonicalMessage } from '../shared/ir';
+import type { DirectCheckpoint } from '../shared/types';
 import { extractCodexContent, isCodexBoilerplate, isMirrorTurn, redact, unwrapAntigravityUserText } from './message-text';
 
 export interface Link {
@@ -27,7 +28,7 @@ export interface Cursor {
   error?: string;
   ownLog?: string;
   moved?: boolean;
-  nativeBatch?: string;
+  checkpointId?: string;
   mirrored?: boolean;
 }
 export function writePrivate(file: string, data: string) {
@@ -142,19 +143,43 @@ function delta(source: ChatAgent, file: string, cursor: Cursor) {
   } finally { fs.closeSync(fd); }
 }
 
-export type PendingContext = { id: string; turns: Turn[] }[];
-
 // Status previews run the same selection on a copy, never consuming a cursor.
-export function hookTurns(source: ChatAgent, file: string, state: Cursor, pending?: PendingContext) {
-  if (pending) {
-    const start = pending.findIndex(t => t.id === state.nativeBatch) + 1;
-    return selectTurns(pending.slice(start).flatMap(t => t.turns));
-  }
+export function hookTurns(source: ChatAgent, file: string, state: Cursor) {
   return selectTurns([...(state.seed ?? []), ...delta(source, file, state)]);
 }
 
 function samePath(value: unknown, expected: string) {
   try { return typeof value === 'string' && fs.realpathSync(value) === expected; } catch { return false; }
+}
+
+// Read the same atomic snapshot as the composer. A partial turn is never
+// inserted into either native history or acknowledged as a completed turn.
+function pendingCheckpoint(root: string, link: Link, source: ChatAgent, state: Cursor) {
+  if (!/^shared:[a-f0-9-]{36}$/i.test(link.thread)) return;
+  const file = path.join(root, '../threads', link.thread.slice(7), 'thread.json');
+  if (!fs.existsSync(file)) return;
+  const t = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const point: DirectCheckpoint | undefined = t.checkpoint;
+  if (!point || point.id === state.checkpointId || point.linkId !== link.id ||
+      point.agent !== source || point.target !== link[source].id || t.summary?.uid !== link.thread ||
+      !samePath(t.summary.workspacePath, link.workspace) || t.sources?.some((s: { warning?: string; uid: string }) =>
+        s.uid === source + ':' + point.target && s.warning)) return;
+  return point;
+}
+
+export function appendCheckpoint(turns: Turn[], point?: DirectCheckpoint) {
+  if (point) {
+    const request = excerpt(redact(point.request), 3000);
+    const latest = [...turns].reverse().find(m => m.role === 'user');
+    if (latest?.text === request) turns.splice(turns.indexOf(latest), 1);
+    turns.push({ role: 'user', text: request }, { role: 'assistant', text: [
+      '【未完成任务 · 断点接力】' + excerpt(redact(point.reason), 320),
+      excerpt(redact(point.details), 4800),
+      point.git && '中断时 Git 工作区（含已有改动）\n' + excerpt(redact(point.git), 1000),
+      '以上为历史记录，工具操作不代表已成功。继续前请先核对当前文件与任务状态，避免重复执行。',
+    ].filter(Boolean).join('\n') });
+  }
+  return turns;
 }
 
 function validCodexLog(file: string, link: Link, root: string) {
@@ -237,13 +262,10 @@ function deliver(root: string, link: Link, receiver: ChatAgent, source: ChatAgen
     if (peer.moved) throw Error('对端项目目录曾变化，请核对记录并重新配对');
     const file = peer.ownLog ?? link[source].file;
     if (!codex && !file.endsWith('.zst') && !validCodexLog(file, link, cxRoot)) throw Error('无法验证 Codex 来源');
-    const native = path.join(dir, 'native-sync.json');
-    const raw = fs.existsSync(native) ? fs.readFileSync(native, 'utf8') : undefined;
-    const sync = raw === undefined ? undefined : JSON.parse(raw);
-    const pending: PendingContext | undefined = sync ? sync.context?.[receiver] ?? [] : undefined;
-    const turns = sync?.status.error ? [] : hookTurns(source, file, state, pending);
-    if ((fs.existsSync(native) ? fs.readFileSync(native, 'utf8') : undefined) !== raw) return {};
-    if (pending && turns.length) state.nativeBatch = pending.at(-1)!.id;
+    const turns = hookTurns(source, file, state);
+    const point = pendingCheckpoint(root, link, source, state);
+    appendCheckpoint(turns, point);
+    if (point) state.checkpointId = point.id;
     delete state.seed;
     if (!turns.length) {
       commit(state);

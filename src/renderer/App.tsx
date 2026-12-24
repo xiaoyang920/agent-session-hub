@@ -22,7 +22,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import type { AgentId, CanonicalMessage, CanonicalSession } from '../shared/ir';
+import type { AgentId, CanonicalSession } from '../shared/ir';
 import type { ChatUpdate, HandoffResult, HubOverview, LocalFilePreview, TransferMode } from '../shared/types';
 import { buildHandoffPrompt, modeNames } from '../shared/handoff';
 import {
@@ -34,8 +34,9 @@ import {
 } from '../shared/sidebar-tree';
 import { MarkdownView } from './components/MarkdownView';
 import { SharedComposer, chatNames } from './components/SharedComposer';
-import { AppPairing, findPair, pairDetails, pairSummary } from './components/AppPairing';
-import { MessageItem } from './components/MessageItem';
+import { AppPairing, findPair, pairDetails, pairHealth, pairSummary } from './components/AppPairing';
+import { ChatTurn } from './components/MessageItem';
+import { displayPage } from './chat-display';
 import { NativeCopy } from './components/NativeCopy';
 
 const PAGE_CHUNK = 30;
@@ -266,14 +267,10 @@ export function App() {
     setCollapsedBundles((prev) => ({ ...prev, [uid]: !prev[uid] }));
   }, []);
 
-  const visibleMessages = useMemo<CanonicalMessage[]>(() => {
-    if (!session) return [];
-    const list = session.messages;
-    const start = Math.max(0, list.length - visibleCount);
-    return list.slice(start).filter(m => !session.shared || !/^(?:【Session Hub · 来自 |::browser-complete\{)/.test(m.text));
-  }, [session, visibleCount]);
-
-  const hiddenEarlierCount = session ? Math.max(0, session.messages.length - visibleCount) : 0;
+  const { turns, hiddenEarlierCount } = useMemo(
+    () => displayPage(session?.messages ?? [], visibleCount, !!session?.shared),
+    [session?.messages, session?.shared, visibleCount]
+  );
 
   // Zero-re-render scroll handler: only triggers React state when crossing threshold!
   const handleScroll = useCallback(() => {
@@ -501,7 +498,7 @@ export function App() {
               onClick={() => void loadOverview(true)}
               disabled={loading}
             >
-              <RefreshCw size={14} />
+              <RefreshCw size={14} className={loading ? 'spin' : ''} />
             </button>
           </div>
         </div>
@@ -512,13 +509,23 @@ export function App() {
           </button>
           {chatError && <div className="chat-warning">{chatError}</div>}
           <div className="search-wrap">
-            <Search size={13} />
+            <Search size={13} className="search-icon" />
             <input
               className="sidebar-search"
               placeholder="搜索会话或项目…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
+            {searchQuery && (
+              <button
+                type="button"
+                className="search-clear-btn"
+                aria-label="清空搜索"
+                onClick={() => setSearchQuery('')}
+              >
+                <X size={12} />
+              </button>
+            )}
           </div>
 
           <div className="agent-filter-pills">
@@ -631,9 +638,10 @@ export function App() {
                     <CopyPlus size={14}/>原生副本
                   </button>}
                 {(session.shared || session.agent === 'codex' || session.agent === 'antigravity' || !!pair) &&
-                  <button className="subtle-btn pair-entry" onClick={() => setPairOpen(true)}
+                  <button className={`subtle-btn pair-entry ${pair ? 'health-' + pairHealth(pair) : ''}`} onClick={() => setPairOpen(true)}
                     title={pair ? pairDetails(pair) : "管理原生 App 互通及只读会话来源"}>
-                    <Plug size={14} />{pair ? pairSummary(pair) : session.shared ? '会话来源' : 'App 互通'}
+                    {pair ? <span className={`health-dot ${pairHealth(pair)}`} /> : <Plug size={13} />}
+                    <span>{pair ? pairSummary(pair) : session.shared ? '会话来源' : 'App 互通'}</span>
                   </button>}
                 {!session.shared && <button className="subtle-btn shared-entry" disabled={creating}
                   onClick={() => pair ? setSelectedUid(pair.thread) : void createChat(session.uid)} title="保留当前对话，在这里切换 Codex 和 Antigravity">
@@ -683,15 +691,11 @@ export function App() {
                       </div>
                     )}
 
-                    {visibleMessages.map((msg) => (
-                      <React.Fragment key={msg.id}>
-                        {session.shared && msg.role === 'assistant' && <div className="agent-author">
-                          <span className={'dot ' + (msg.authorAgent ?? session.agent)} />
-                          {agentFullName(msg.authorAgent ?? session.agent)}
-                          {msg.model && !msg.mirrored && <small className="reply-model" title="原生会话记录的模型">{msg.model}</small>}
-                        </div>}
-                        <MessageItem msg={msg} onLinkClick={handleLinkClick} />
-                      </React.Fragment>
+                    {turns.map(turn => (
+                      <ChatTurn key={session.uid + '/' + turn.first.id} turn={turn}
+                        agent={turn.first.authorAgent ?? session.agent}
+                        author={session.shared ? agentFullName(turn.first.authorAgent ?? session.agent) : undefined}
+                        onLinkClick={handleLinkClick} />
                     ))}
                     {session.shared && !session.messages.length && !running && (
                       <div className="chat-welcome">

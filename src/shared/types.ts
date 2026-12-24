@@ -83,10 +83,23 @@ export interface AppDelivery {
   state: 'sending' | 'queued' | 'seen' | 'unknown';
   issue?: string;
   observed?: boolean;
+  userIndex?: number;
+}
+
+export interface DirectCheckpoint {
+  id: string;
+  linkId: string;
+  agent: ChatAgent;
+  target: string;
+  request: string;
+  reason: string;
+  details: string;
+  git?: string;
 }
 
 export interface ChatUpdate {
   direct?: AppDelivery;
+  checkpoint?: DirectCheckpoint;
   desktop?: ChatAgent;
   uid: string;
   shared: SharedChat;
@@ -119,17 +132,7 @@ export interface AppLink {
   antigravity: { id: string; title: string };
 }
 
-export interface NativeSyncStatus {
-  pending: Record<ChatAgent, number>;
-  written: Record<ChatAgent, number>;
-  waiting?: Partial<Record<ChatAgent, 'app' | 'turn' | 'check'>>;
-  checking?: boolean;
-  lastWrite?: string;
-  error?: string;
-}
-
 export interface AppLinkStatus extends AppLink {
-  nativeSync?: NativeSyncStatus;
   status: Record<ChatAgent, {
     seen?: string; injected?: string; error?: string; batch?: string; count?: number;
     recorded?: boolean; replied?: boolean; pending?: number;
@@ -180,7 +183,6 @@ export interface SessionHubApi {
   createNativeCopy: (request: NativeCopyRequest, version: string) => Promise<string>;
   openNativeCopy: (target: ChatAgent, id: string) => Promise<void>;
   panelUrl: (id: string) => Promise<string>;
-  setNativeSync: (id: string, enabled: boolean) => Promise<AppLinkStatus[]>;
   listAppLinks: () => Promise<AppLinkStatus[]>;
   linkApps: (codex: string, antigravity: string, thread?: string) => Promise<AppLinkStatus[]>;
   unlinkApps: (id: string) => Promise<AppLinkStatus[]>;
