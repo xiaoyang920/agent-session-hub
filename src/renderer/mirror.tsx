@@ -6,7 +6,7 @@ import { MarkdownView } from './components/MarkdownView';
 import './styles.css';
 import './mirror.css';
 
-const names = { codex: 'Codex', antigravity: 'Antigravity' };
+const names = { codex: 'Codex', antigravity: 'Antigravity', workbuddy: 'WorkBuddy' };
 const page = 36;
 const inert = () => {};
 const formatter = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -112,8 +112,8 @@ function Mirror() {
         {!notice && <small><i />已连接</small>}</div>
       <div className="finder"><Search size={14} /><input type="search" value={query} placeholder="搜索全部对话"
         onChange={e => { reset(); setQuery(e.target.value); }} /></div>
-      <nav>{['all', 'codex', 'antigravity'].map(a => <button key={a} aria-pressed={a === agent}
-        onClick={() => { reset(); setAgent(a); }}>{a === 'all' ? '全部' : names[a as keyof typeof names]}</button>)}
+      <nav>{(['all', 'codex', 'antigravity', ...(data?.rows.some(r => r.agent === 'workbuddy') ? (['workbuddy'] as const) : [])] as const).map(a => <button key={a} aria-pressed={a === agent}
+        onClick={() => { reset(); setAgent(a); }}>{a === 'all' ? '全部' : names[a]}</button>)}
         <span>{rows.length} 条</span></nav>
     </header>
     {notice && <aside role="status">{notice}</aside>}

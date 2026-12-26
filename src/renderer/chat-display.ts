@@ -2,8 +2,6 @@ import type { CanonicalMessage, CanonicalToolCall, NormalizedToolKind } from '..
 import { focusText, readPlan, type PlanStep } from '../core/tool-summary';
 export { focusText, readPlan, type PlanStep };
 
-export const staleProgressMs = 90_000;
-
 export const actions: Record<NormalizedToolKind, string> = {
   file_read: '查看文件', file_write: '编辑文件', shell_run: '运行命令',
   search: '搜索项目', web: '浏览网页', agent: '调用 Agent', other: '调用工具',

@@ -11,6 +11,7 @@ export interface ChatRun {
   agent: ChatAgent;
   cwd: string;
   prompt: string;
+  images?: string[];
   nativeId?: string;
   signal: AbortSignal;
   progress: (preview: string, activity?: boolean) => void;
@@ -45,10 +46,11 @@ export function chatExecutable(agent: ChatAgent): string | null {
   return null;
 }
 
-export function chatArgs(agent: ChatAgent, prompt: string, id?: string): string[] {
+export function chatArgs(agent: ChatAgent, prompt: string, id?: string, images?: string[]): string[] {
   if (id && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id)) throw new Error('无效的原生会话 ID');
+  const imgFlags = agent === 'codex' && images?.length ? images.flatMap(file => ['-i', file]) : [];
   return agent === 'codex'
-    ? ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write', ...(id ? ['resume', id] : []), '-']
+    ? ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write', ...(id ? ['resume', id] : []), ...imgFlags, '-']
     : ['--output-format', 'stream-json', '--disable-slash-commands', ...(id ? ['--conversation', id] : []), '--print', prompt];
 }
 
@@ -212,7 +214,7 @@ export const runChat: ChatRunner = run => runChatProcess(run, chatExecutable(run
 export async function runChatProcess(run: ChatRun, bin: string | null): Promise<ChatReply> {
   run.signal.throwIfAborted();
   if (!bin) throw new Error('未找到 ' + (run.agent === 'codex' ? 'Codex' : 'agy') + ' CLI，请安装并登录。');
-  const args = chatArgs(run.agent, run.prompt, run.nativeId);
+  const args = chatArgs(run.agent, run.prompt, run.nativeId, run.images);
   const js = bin.endsWith('.js');
   const exe = js ? findExecutable(['node'])! : bin;
   if (js) args.unshift(bin);

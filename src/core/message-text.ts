@@ -50,6 +50,17 @@ export function unwrapAntigravityUserText(raw: string, includeNotices = false): 
     .trim();
 }
 
+export function unwrapWorkBuddyUserText(raw: string): string {
+  const queryMatch = /<user_query>([\s\S]*?)<\/user_query>/i.exec(raw);
+  if (queryMatch) {
+    return queryMatch[1].trim();
+  }
+  return raw
+    .replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, '')
+    .replace(/<\/?user_query>/gi, '')
+    .trim();
+}
+
 export function isMirrorTurn(id: unknown) {
   return typeof id === 'string' && /^48554231-[a-f0-9]{4}-4[a-f0-9]{3}-8[a-f0-9]{3}-[a-f0-9]{12}$/i.test(id);
 }

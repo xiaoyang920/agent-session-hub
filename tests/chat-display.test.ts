@@ -58,6 +58,9 @@ test('plans support both native formats, redact secrets and tolerate malformed d
     [{ title: 'password=[已隐藏]', status: 'done' }]);
   assert.equal(readPlan({ ...steps('done'), args: { steps: 'invalid' } }), undefined);
   assert.deepEqual(readPlan(steps('pending'))?.[0].status, 'pending');
+  assert.deepEqual(readPlan(steps('failed'))?.[0].status, 'failed');
+  assert.deepEqual(readPlan(steps('skipped'))?.[0].status, 'skipped');
+  assert.deepEqual(readPlan(steps('other_state'))?.[0].status, 'unknown');
   assert.equal(focusText({ ...read, name: 'update_focus', args: { focus: '测试 token=abc' } }), '测试 token=[已隐藏]');
 });
 

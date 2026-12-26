@@ -89,8 +89,10 @@ function uniqueRecent(items: string[]) {
 }
 
 function formatPlan(plan: PlanStep[]) {
-  const marks = { done: '已完成', in_progress: '进行中', pending: '待办', unknown: '未知' };
-  return plan.length ? ['in_progress', 'pending', 'unknown', 'done'].flatMap(status =>
+  const marks: Record<PlanStep['status'], string> = {
+    done: '已完成', in_progress: '进行中', pending: '待办', failed: '未完成', skipped: '已跳过', unknown: '未知',
+  };
+  return plan.length ? (['in_progress', 'failed', 'pending', 'unknown', 'skipped', 'done'] as const).flatMap(status =>
     plan.filter(s => s.status === status).map(s => marks[s.status] + ' ' + compact(s.title, 120))).join('、') : '已清空';
 }
 
@@ -216,6 +218,40 @@ export class NativeActivity {
       if (this.archive) this.log({ kind: 'call', id, name: t.name, input: clean(JSON.stringify(args ?? {})) });
       if (t.result != null || t.output != null || t.exit_code != null) this.complete(op, t, t.result ?? t.output);
       else this.pending.push(op);
+    }
+  }
+
+  workbuddy(row: Row) {
+    if (row.type === 'function_call_result') {
+      const id = typeof row.callId === 'string' ? row.callId : idOf(row);
+      const out = row.output;
+      const text = typeof out === 'string'
+        ? out
+        : out && typeof out === 'object' && typeof (out as Row).text === 'string'
+          ? String((out as Row).text)
+          : outputText(out);
+      const status = typeof row.status === 'string' ? row.status.toLowerCase() : '';
+      const flagged: Row = status === 'error' || status === 'failed'
+        ? { ...row, is_error: true, output: text }
+        : { ...row, output: text };
+      this.result(flagged, id);
+      return;
+    }
+    if (row.type !== 'function_call' || typeof row.name !== 'string') return;
+    let args: Row | undefined;
+    if (typeof row.arguments === 'string' && row.arguments.trim()) {
+      try { args = record(JSON.parse(row.arguments)); } catch { args = undefined; }
+    } else {
+      args = record(row.arguments);
+    }
+    const id = typeof row.callId === 'string' ? row.callId : idOf(row);
+    const op = this.add(
+      { name: row.name, kind: classifyToolKind(row.name), args, summary: summarizeToolArgs(row.name, args) },
+      id
+    );
+    if (id) this.pending.push(op);
+    if (this.archive) {
+      this.log({ kind: 'call', id, name: row.name, input: clean(typeof row.arguments === 'string' ? row.arguments : JSON.stringify(args ?? {})) });
     }
   }
 

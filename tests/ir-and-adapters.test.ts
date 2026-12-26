@@ -223,3 +223,108 @@ test('Codex filters guardian_review subagents and merges multi-window rollouts w
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('Codex and Antigravity compute accurate cumulative token totals and cache hit rates', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ash-tok-'));
+  try {
+    const codexDir = path.join(tmpHome, '.codex', 'sessions', '2026', '12', '25');
+    fs.mkdirSync(codexDir, { recursive: true });
+    const cxId = '11111111-2222-3333-4444-555555555555';
+    fs.writeFileSync(
+      path.join(codexDir, `rollout-2026-12-25T10-00-00-${cxId}.jsonl`),
+      [
+        { type: 'session_meta', timestamp: '2026-12-25T10:00:00Z', payload: { id: cxId, thread_source: 'user', cwd: tmpHome } },
+        { type: 'response_item', timestamp: '2026-12-25T10:00:01Z', payload: { id: 'u1', type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Hi' }] } },
+        { type: 'token_usage_record', timestamp: '2026-12-25T10:00:02Z', payload: {
+          usage: { input_tokens: 10000, cached_input_tokens: 9000, output_tokens: 500, reasoning_output_tokens: 100, total_tokens: 10500 },
+          thread_token_usage: { input_tokens: 20000, cached_input_tokens: 18000, output_tokens: 1000, reasoning_output_tokens: 200, total_tokens: 21000 },
+        } },
+        { type: 'event_msg', timestamp: '2026-12-25T10:00:03Z', payload: { type: 'token_count', info: {
+          last_token_usage: { total_tokens: 10500 },
+          model_context_window: 258400,
+        } } },
+        { type: 'response_item', timestamp: '2026-12-25T10:00:04Z', payload: { id: 'a1', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done' }] } },
+      ].map(r => JSON.stringify(r)).join('\n') + '\n',
+      'utf-8'
+    );
+
+    const agId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const agDir = path.join(tmpHome, '.gemini', 'antigravity', 'brain', agId, '.system_generated', 'logs');
+    fs.mkdirSync(agDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(agDir, 'transcript.jsonl'),
+      [
+        { type: 'USER_INPUT', step_index: 0, created_at: '2026-12-25T10:01:00Z', content: 'Hello' },
+        { type: 'PLANNER_RESPONSE', step_index: 1, created_at: '2026-12-25T10:01:02Z', content: 'Reply 1', input_tokens: 1000, cache_read_tokens: 9000, output_tokens: 200 },
+        { type: 'PLANNER_RESPONSE', step_index: 2, created_at: '2026-12-25T10:01:05Z', content: 'Reply 2', input_tokens: 500, cache_read_tokens: 9500, output_tokens: 300 },
+      ].map(r => JSON.stringify(r)).join('\n') + '\n',
+      'utf-8'
+    );
+
+    const reg = new SessionHubRegistry(tmpHome);
+    reg.refreshIndex();
+    const cx = reg.getSession(`codex:${cxId}`)!;
+    assert.equal(cx.tokenStats?.inputTokens, 20000);
+    assert.equal(cx.tokenStats?.cachedInputTokens, 18000);
+    assert.equal(cx.tokenStats?.outputTokens, 1000);
+    assert.equal(cx.tokenStats?.reasoningTokens, 200);
+    assert.equal(cx.tokenStats?.totalTokens, 21000);
+    assert.equal(cx.tokenStats?.contextWindow, 258400);
+
+    const ag = reg.getSession(`antigravity:${agId}`)!;
+    assert.equal(ag.tokenStats?.inputTokens, 20000);
+    assert.equal(ag.tokenStats?.cachedInputTokens, 18500);
+    assert.equal(ag.tokenStats?.outputTokens, 500);
+    assert.equal(ag.tokenStats?.totalTokens, 20500);
+    assert.equal(ag.tokenStats?.requests, 2);
+    assert.equal(ag.tokenStats?.lastContextTokens, 10000);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('syncNative skips re-parsing when unchanged and streams live progress then final reply on append', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ash-live-'));
+  try {
+    const agId = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
+    const agDir = path.join(tmpHome, '.gemini', 'antigravity', 'brain', agId, '.system_generated', 'logs');
+    fs.mkdirSync(agDir, { recursive: true });
+    const logFile = path.join(agDir, 'transcript.jsonl');
+    const nowIso = new Date().toISOString();
+    fs.writeFileSync(
+      logFile,
+      [
+        { type: 'USER_INPUT', step_index: 0, created_at: nowIso, content: '帮我重新打包' },
+        { type: 'PLANNER_RESPONSE', step_index: 1, created_at: nowIso, content: '', tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }] },
+      ].map(r => JSON.stringify(r)).join('\n') + '\n',
+      'utf-8'
+    );
+
+    const reg = new SessionHubRegistry(tmpHome);
+    reg.refreshIndex();
+    const first = reg.syncNative(`antigravity:${agId}`)!;
+    assert.equal(first.changed, true);
+    assert.equal(first.session?.messages.length, 2);
+    assert.equal(first.live?.agent, 'antigravity');
+    assert.equal(first.live?.pending, 1);
+
+    const unchanged = reg.syncNative(`antigravity:${agId}`, first.stamp)!;
+    assert.equal(unchanged.changed, false);
+    assert.equal(unchanged.session, undefined);
+
+    fs.appendFileSync(
+      logFile,
+      [
+        { type: 'GENERIC', step_index: 2, created_at: new Date().toISOString(), status: 'DONE', content: 'ok' },
+        { type: 'PLANNER_RESPONSE', step_index: 3, created_at: new Date().toISOString(), content: '打包已完成，请查看结果。' },
+      ].map(r => JSON.stringify(r)).join('\n') + '\n',
+      'utf-8'
+    );
+    const second = reg.syncNative(`antigravity:${agId}`, first.stamp)!;
+    assert.equal(second.changed, true);
+    assert.equal(second.session?.messages.at(-1)?.text, '打包已完成，请查看结果。');
+    assert.equal(second.live, undefined);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

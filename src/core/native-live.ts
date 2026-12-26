@@ -1,5 +1,5 @@
 import type { CanonicalMessage, CanonicalSession, CanonicalToolCall, NativeAction } from '../shared/ir';
-import type { AppDelivery, NativeLive } from '../shared/types';
+import type { AppDelivery, NativeLive, PendingAction } from '../shared/types';
 import { redact } from './message-text';
 import { focusText, readPlan } from './tool-summary';
 
@@ -28,9 +28,74 @@ export function nativeActions(value: unknown): NativeAction[] {
   });
 }
 
+// Keep only short, displayable fields. No raw tool input, script bodies or
+// untrusted HTML is needed for a waiting indicator.
+function preview(value: unknown, limit = 160) {
+  if (typeof value !== 'string') return '';
+  const scrubbed = redact(value)
+    .replace(/((?:--?(?:password|token|api[-_]key|secret|cookie|auth|user|header)|-[uH])(?:\s+|=))(?:"[^"]*"|'[^']*'|\S+)/gi, '$1[已隐藏]')
+    .replace(/(https?:\/\/)[^/\s@]+@/gi, '$1[已隐藏]@')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u202a-\u202e\u2066-\u2069]/g, '').trim();
+  const line = scrubbed.split(/[\r\n]/, 1)[0].slice(0, limit);
+  return line.length < scrubbed.length ? line + '…' : line;
+}
+
+function pendingAction(tool: CanonicalToolCall, since: number): PendingAction | undefined {
+  const a = tool.args ?? {};
+  const name = tool.name.toLowerCase().replace(/[_-]/g, '');
+  if (['askquestion', 'askuserquestion', 'requestuserinput', 'requestuserinputasync'].includes(name)) {
+    const questions = a.questions ?? a.Questions;
+    const first = Array.isArray(questions) ? questions[0] : undefined;
+    const q = object(first) ?? a;
+    const options = q.options ?? q.Options ?? q.choices ?? q.Choices;
+    return {
+      kind: 'question', since,
+      title: preview(typeof first === 'string' ? first : q.question ?? q.Question ?? q.title ?? q.Title ?? q.prompt) || '请在原生 App 中回答问题',
+      options: Array.isArray(options) ? options.slice(0, 8).map(o => {
+        const item = object(o);
+        return preview(item ? item.label ?? item.Label ?? item.title ?? item.text : o, 100);
+      }).filter(Boolean) : undefined,
+    };
+  }
+  const elevated = tool.execution !== 'running' &&
+    (a.BypassSandbox === true || a.BypassSandbox === 'true' || a.sandbox_permissions === 'require_escalated');
+  if (!elevated && tool.kind !== 'shell_run') return;
+  const command = preview(a.CommandLine ?? a.cmd ?? a.command, 300);
+  const title = preview(a.toolSummary ?? a.justification ?? a.description ?? a.Summary);
+  // A JS wrapper or shell script can contain arbitrary text that looks like
+  // a permission request. Never infer a prompt from its source code.
+  if (!command && !title && !elevated) return;
+  return { kind: elevated ? 'permission' : 'command', since,
+    title: title || (elevated ? '请求在沙盒外运行命令' : '运行命令'), command: command || undefined };
+}
+
+function activeTool(replies: CanonicalMessage[], agent: NativeLive['agent'], updated: number) {
+  // Antigravity associates GENERIC results only with the latest planner step.
+  // Missing results in an earlier step should not keep a question on screen.
+  const groups = agent === 'antigravity' ? replies.slice(-1) : replies;
+  let pending = 0;
+  let current: CanonicalToolCall | undefined;
+  let wait: PendingAction | undefined;
+  const priority = { question: 3, permission: 2, command: 1 };
+  for (const m of groups) {
+    for (const tool of m.toolCalls ?? []) {
+      if (tool.execution !== 'pending' && tool.execution !== 'running') continue;
+      pending++;
+      const since = Date.parse(tool.startedAt ?? m.timestamp ?? '') || updated;
+      const candidate = pendingAction(tool, since);
+      if (!wait || (candidate && priority[candidate.kind] >= priority[wait.kind])) {
+        current = tool;
+        wait = candidate;
+      }
+    }
+  }
+  return { pending, current, wait };
+}
+
+
 export function liveActivity(native: CanonicalSession, delivery?: AppDelivery): NativeLive | undefined {
   const agent = native.agent;
-  if (agent !== 'codex' && agent !== 'antigravity') return;
+  if (agent !== 'codex' && agent !== 'antigravity' && agent !== 'workbuddy') return;
   const index = native.metadata.openUser;
   if (typeof index !== 'number' || native.messages[index]?.role !== 'user' || native.interruption) return;
   const ticket = delivery && native.uid === delivery.agent + ':' + delivery.target ? delivery : undefined;
@@ -42,14 +107,14 @@ export function liveActivity(native: CanonicalSession, delivery?: AppDelivery): 
   const started = Date.parse(native.messages[index].timestamp ?? '') || (matched ? ticket.created : undefined);
   if (!started || !replies.length) return;
   const tools = replies.flatMap(m => m.toolCalls ?? []);
-  const pending = tools.filter(t => t.execution === 'pending');
-  const current = pending.at(-1);
+  const updated = Date.parse(native.updatedAt) || started;
+  const { pending, current, wait } = activeTool(replies, agent, updated);
   const plan = tools.slice().reverse().find(t => t.name === 'update_plan' || t.name === 'update_steps');
   const step = plan && readPlan(plan)?.find(s => s.status === 'in_progress');
   const latestFocus = tools.slice().reverse().find(t => t.name === 'update_focus');
   const action = (current && toolLabel(current)) || (latestFocus && focusText(latestFocus)) || step?.title;
-  return { agent, started, updated: Date.parse(native.updatedAt) || started, tools: tools.length,
-    pending: pending.length, action: short(action) || undefined };
+  return { agent, started, updated, tools: tools.length, pending, wait,
+    action: short(action) || undefined };
 }
 
 function toolLabel(tool: CanonicalToolCall) {

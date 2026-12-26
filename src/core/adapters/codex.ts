@@ -13,6 +13,8 @@ import {
   type CanonicalSession,
   type CanonicalSessionSummary,
   type CanonicalToolCall,
+  type SessionTokenStats,
+  type TokenUsageBucket,
 } from '../../shared/ir';
 import type { HandoffOptions, HandoffResult } from '../../shared/types';
 import { launchInTerminal, shellQuotePosix, shellQuoteWinCmd } from '../launcher';
@@ -316,6 +318,25 @@ export class CodexAdapter implements AgentAdapter {
     let lastCompactMsgIdx = 0;
     let lastCompactSummary: string | undefined;
     let sourceUsage: CanonicalSession['sourceUsage'];
+    let bestTotals: { input: number; cached: number; output: number; reasoning: number; total: number } | undefined;
+    let tokenRequests = 0;
+    const recordTotals = (u?: {
+      input_tokens?: number; cached_input_tokens?: number; output_tokens?: number;
+      reasoning_output_tokens?: number; total_tokens?: number;
+    } | null) => {
+      if (!u || typeof u.input_tokens !== 'number' || typeof u.output_tokens !== 'number') return;
+      const total = typeof u.total_tokens === 'number' && u.total_tokens > 0
+        ? u.total_tokens : u.input_tokens + u.output_tokens;
+      if (!bestTotals || total >= bestTotals.total) {
+        bestTotals = {
+          input: u.input_tokens,
+          cached: typeof u.cached_input_tokens === 'number' ? Math.min(u.cached_input_tokens, u.input_tokens) : 0,
+          output: u.output_tokens,
+          reasoning: typeof u.reasoning_output_tokens === 'number' ? u.reasoning_output_tokens : 0,
+          total,
+        };
+      }
+    };
     const calls = new Map<string, CanonicalToolCall>();
     let currentCall: CanonicalToolCall | undefined;
     const historyKeys = new Set<string>();
@@ -405,14 +426,21 @@ export class CodexAdapter implements AgentAdapter {
           if (typeof payload.model === 'string') model = payload.model;
           if (!workspacePath && typeof payload.cwd === 'string') workspacePath = payload.cwd;
         } else if (type === 'event_msg' && payload.type === 'token_count') {
-          const info = payload.info as { last_token_usage?: { total_tokens?: number }; model_context_window?: number } | null;
+          const info = payload.info as {
+            last_token_usage?: { total_tokens?: number };
+            total_token_usage?: { input_tokens?: number; cached_input_tokens?: number; output_tokens?: number; reasoning_output_tokens?: number; total_tokens?: number };
+            model_context_window?: number;
+          } | null;
           const tokens = info?.last_token_usage?.total_tokens;
           if (typeof tokens === 'number' && tokens > 0) sourceUsage = { tokens, window: info?.model_context_window };
+          recordTotals(info?.total_token_usage);
         } else if (type === 'token_usage_record') {
           const usage = payload.usage as { total_tokens?: number } | undefined;
           if (typeof usage?.total_tokens === 'number' && usage.total_tokens > 0) {
             sourceUsage = { tokens: usage.total_tokens, window: sourceUsage?.window };
+            tokenRequests++;
           }
+          recordTotals(payload.thread_token_usage as Parameters<typeof recordTotals>[0]);
           if (!model && typeof payload.model === 'string') model = payload.model;
         } else if (type === 'response_item') {
           const pType = payload.type;
@@ -456,6 +484,7 @@ export class CodexAdapter implements AgentAdapter {
             const tc = readToolCall(payload, filesTouched, commandsRun);
             currentCall = tc;
             tc.execution = 'pending';
+            tc.startedAt = ts;
             if (typeof payload.call_id === 'string') calls.set(payload.call_id, tc);
             const prev = messages[messages.length - 1];
             if (messages.length > lastCompactMsgIdx && prev?.role === 'assistant') {
@@ -543,6 +572,21 @@ export class CodexAdapter implements AgentAdapter {
       charCount: activeChars,
     };
 
+    let tokenStats: SessionTokenStats | undefined;
+    if (bestTotals && bestTotals.total > 0) {
+      const bucket: TokenUsageBucket = {
+        inputTokens: bestTotals.input,
+        cachedInputTokens: bestTotals.cached,
+        outputTokens: bestTotals.output,
+        reasoningTokens: bestTotals.reasoning || undefined,
+        totalTokens: bestTotals.total,
+        requests: tokenRequests || undefined,
+        lastContextTokens: sourceUsage?.tokens,
+        contextWindow: sourceUsage?.window,
+      };
+      tokenStats = { ...bucket, byAgent: { codex: bucket } };
+    }
+
     return {
       summary,
       session: {
@@ -552,6 +596,7 @@ export class CodexAdapter implements AgentAdapter {
         messages,
         activeContext,
         sourceUsage,
+        tokenStats,
         filesTouched: [...filesTouched],
         commandsRun: [...commandsRun],
         metadata: {

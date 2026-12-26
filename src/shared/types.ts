@@ -1,4 +1,4 @@
-import type { AgentId, ChatAgent, SharedChat, CanonicalMessage, CanonicalSession, CanonicalSessionSummary } from './ir';
+import type { AgentId, ChatAgent, DesktopAgent, SharedChat, CanonicalMessage, CanonicalSession, CanonicalSessionSummary, SessionTokenStats } from './ir';
 
 export type ContinueMode = 'native-session' | 'api-handoff' | 'prompt-handoff';
 
@@ -98,8 +98,17 @@ export interface DirectCheckpoint {
   git?: string;
 }
 
+export interface PendingAction {
+  kind: 'question' | 'permission' | 'command';
+  since: number;
+  title: string;
+  command?: string;
+  options?: string[];
+}
+
 export interface NativeLive {
-  agent: ChatAgent;
+  agent: DesktopAgent;
+  wait?: PendingAction;
   started: number;
   updated: number;
   tools: number;
@@ -107,14 +116,30 @@ export interface NativeLive {
   action?: string;
 }
 
+export interface AttachedImage {
+  path: string;
+  name: string;
+  mime: string;
+  size: number;
+  previewUrl: string;
+}
+
+export interface NativeSessionUpdate {
+  changed: boolean;
+  stamp: string;
+  session?: CanonicalSession;
+  live?: NativeLive;
+}
+
 export interface ChatUpdate {
   live?: NativeLive[];
   toolUpdates?: Pick<CanonicalMessage, 'id' | 'toolCalls'>[];
   direct?: AppDelivery;
   checkpoint?: DirectCheckpoint;
-  desktop?: ChatAgent;
+  desktop?: DesktopAgent;
   uid: string;
   shared: SharedChat;
+  tokenStats?: SessionTokenStats;
   offset: number;
   messages: CanonicalMessage[];
   running?: { agent: ChatAgent; request: string; preview: string; tools?: number; stopping?: boolean };
@@ -122,7 +147,7 @@ export interface ChatUpdate {
 }
 
 export interface PanelMessage {
-  agent: ChatAgent;
+  agent: DesktopAgent;
   id: string;
   role: 'user' | 'assistant';
   timestamp?: string;
@@ -136,19 +161,24 @@ export interface HistoryPanelData {
   rows: PanelMessage[];
 }
 
+export interface PeerSyncStatus {
+  seen?: string; injected?: string; error?: string; batch?: string; count?: number;
+  recorded?: boolean; replied?: boolean; pending?: number; trace?: string;
+}
+
 export interface AppLink {
   id: string;
   thread: string;
   workspace: string;
   codex: { id: string; title: string };
   antigravity: { id: string; title: string };
+  workbuddy?: { id: string; title: string };
 }
 
 export interface AppLinkStatus extends AppLink {
-  status: Record<ChatAgent, {
-    seen?: string; injected?: string; error?: string; batch?: string; count?: number;
-    recorded?: boolean; replied?: boolean; pending?: number; trace?: string;
-  }>;
+  status: Record<ChatAgent, PeerSyncStatus> & {
+    workbuddy?: PeerSyncStatus;
+  };
 }
 
 export interface HubOverview {
@@ -198,23 +228,31 @@ export interface SessionHubApi {
   listAppLinks: () => Promise<AppLinkStatus[]>;
   linkApps: (codex: string, antigravity: string, thread?: string) => Promise<AppLinkStatus[]>;
   unlinkApps: (id: string) => Promise<AppLinkStatus[]>;
+  linkWorkBuddy: (linkId: string, workbuddyUid: string) => Promise<AppLinkStatus[]>;
+  unlinkWorkBuddy: (linkId: string) => Promise<AppLinkStatus[]>;
+  openDesktopApp: (agent: DesktopAgent) => Promise<boolean>;
   followSource: (thread: string, uid: string, enabled: boolean) => Promise<void>;
   createChat: (sourceUid?: string) => Promise<CanonicalSessionSummary | null>;
   syncChat: (uid: string, offset: number, toolRevision?: number) => Promise<ChatUpdate>;
   directStatus: () => Promise<DirectStatus>;
   directModels: (refresh?: boolean) => Promise<DirectModel[]>;
   installDirect: () => Promise<void>;
-  sendDirect: (uid: string, linkId: string, agent: ChatAgent, request: string, offset: number, model?: string) => Promise<ChatUpdate>;
+  sendDirect: (uid: string, linkId: string, agent: ChatAgent, request: string, offset: number, model?: string, images?: string[]) => Promise<ChatUpdate>;
   dismissDirect: (uid: string, id: string) => Promise<void>;
+  clearFailure: (uid: string) => Promise<void>;
   openDirect: (uid: string, linkId: string, agent: ChatAgent) => Promise<void>;
-  openDesktopChat: (uid: string, agent: ChatAgent, text: string) => Promise<boolean>;
+  openDesktopChat: (uid: string, agent: DesktopAgent, text: string, images?: string[]) => Promise<boolean>;
   cancelDesktopChat: (uid: string) => Promise<void>;
-  previewChat: (uid: string, agent: ChatAgent, text: string, desktop?: boolean) => Promise<string>;
-  sendChat: (uid: string, agent: ChatAgent, request: string, offset: number, reset?: boolean) => Promise<ChatUpdate>;
+  previewChat: (uid: string, agent: DesktopAgent, text: string, desktop?: boolean, images?: string[]) => Promise<string>;
+  sendChat: (uid: string, agent: ChatAgent, request: string, offset: number, reset?: boolean, images?: string[]) => Promise<ChatUpdate>;
+  saveAttachment: (uid: string, name: string, dataUrl: string) => Promise<AttachedImage>;
+  pickImages: (uid: string) => Promise<AttachedImage[]>;
+  readImage: (filePath: string) => Promise<string | null>;
   saveConstraints: (uid: string, text: string) => Promise<void>;
   stopChat: (uid: string) => Promise<void>;
   getOverview: (forceRefresh?: boolean) => Promise<HubOverview>;
   getSession: (uid: string) => Promise<CanonicalSession | null>;
+  syncNative: (uid: string, stamp?: string) => Promise<NativeSessionUpdate | null>;
   searchSessions: (query: string, agent?: AgentId | 'all', workspace?: string) => Promise<CanonicalSessionSummary[]>;
   continueInAgent: (uid: string, options: HandoffOptions) => Promise<HandoffResult>;
   exportSessionIr: (uid: string) => Promise<{ irPath: string; markdownPath: string }>;

@@ -1,14 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import type { CanonicalMessage, CanonicalSession, CanonicalSessionSummary, ChatAgent, SharedChat } from '../shared/ir';
+import type { AgentId, CanonicalMessage, CanonicalSession, CanonicalSessionSummary, ChatAgent, DesktopAgent, SessionTokenStats, SharedChat, TokenUsageBucket } from '../shared/ir';
 import { deriveTitle, directPrompt } from '../shared/ir';
 import type { AppTransport } from './app-direct';
 import { validModel } from './app-sidecar';
+import { liveExpired } from '../shared/live-progress';
 import { liveActivity, refreshTools } from './native-live';
 import { checkpoint } from './direct-checkpoint';
 import type { Link } from './native-hook';
-import type { AppDelivery, ChatUpdate, DirectCheckpoint } from '../shared/types';
+import type { AppDelivery, AttachedImage, ChatUpdate, DirectCheckpoint } from '../shared/types';
 import { buildHandoffPrompt } from '../shared/handoff';
 import { redact } from './message-text';
 import { HubStore } from './store';
@@ -31,7 +32,7 @@ interface Source {
   skipReply?: boolean;
   warning?: string;
   progressOrderChecked?: boolean;
-  toolsChecked?: boolean;
+  liveChecked?: boolean;
   live?: ReturnType<typeof liveActivity>;
 }
 
@@ -172,6 +173,30 @@ function mergeTimeline(base: CanonicalMessage[], extra: CanonicalMessage[]) {
 const now = () => new Date().toISOString();
 const marker = '[Session Hub · ';
 
+const IMAGE_EXTS: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+const EXT_TO_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_IMAGES_PER_TURN = 6;
+
+export function formatRequestWithImages(input: string, images: string[]): string {
+  const base = input.trim();
+  if (!images.length) return base;
+  const text = base || '请查看附带图片';
+  return `${text}\n\n[Hub 图片附件]\n${images.map(p => `- ${p}`).join('\n')}`;
+}
+
 // A thread owns a frozen starting transcript and an append-only timeline. Each
 // CLI acknowledges a prefix of that timeline only after a successful response.
 export class SharedChats {
@@ -179,6 +204,9 @@ export class SharedChats {
   private readonly jobs = new Map<string, Job>();
   private readonly cache = new Map<string, Thread>();
   private readonly versions = new Map<string, number>();
+  private readonly tokenCache = new Map<string, { stamp: string; agent: AgentId; stats?: TokenUsageBucket }>();
+  private readonly threadTokenCache = new Map<string, { key: string; stats?: SessionTokenStats }>();
+  private readonly rolloutCache = new Map<string, { files: string[]; dirs: [string, number][] }>();
 
   constructor(private paths: PlatformPaths,
     private readNative: (uid: string, file?: string) => CanonicalSession | null,
@@ -189,6 +217,62 @@ export class SharedChats {
   private dir(uid: string) {
     if (!/^shared:[a-f0-9-]{36}$/.test(uid)) throw new Error('无效的统一会话 ID');
     return path.join(this.root, uid.slice(7));
+  }
+
+  saveAttachment(uid: string, name: string, dataUrl: string): AttachedImage {
+    const dir = path.join(this.dir(uid), 'attachments');
+    const match = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl);
+    if (!match) throw new Error('仅支持 PNG、JPG、WEBP 或 GIF 图片。');
+    const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const ext = IMAGE_EXTS[mime];
+    const buf = Buffer.from(match[2], 'base64');
+    if (!buf.length || buf.length > MAX_IMAGE_BYTES) throw new Error('单张图片不能超过 10 MB。');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, `${randomUUID()}.${ext}`);
+    fs.writeFileSync(file, buf, { mode: 0o600 });
+    const safeName = path.basename(name || `image.${ext}`).slice(0, 120);
+    return { path: file, name: safeName, mime, size: buf.length, previewUrl: `data:${mime};base64,${buf.toString('base64')}` };
+  }
+
+  importAttachmentFile(uid: string, sourcePath: string): AttachedImage {
+    const dir = path.join(this.dir(uid), 'attachments');
+    const ext = path.extname(sourcePath).toLowerCase();
+    const mime = EXT_TO_MIME[ext];
+    if (!mime) throw new Error('仅支持 PNG、JPG、WEBP 或 GIF 图片。');
+    const stat = fs.statSync(sourcePath);
+    if (!stat.isFile() || !stat.size || stat.size > MAX_IMAGE_BYTES) throw new Error('单张图片不能超过 10 MB。');
+    const buf = fs.readFileSync(sourcePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, `${randomUUID()}${ext === '.jpeg' ? '.jpg' : ext}`);
+    fs.writeFileSync(file, buf, { mode: 0o600 });
+    return {
+      path: file,
+      name: path.basename(sourcePath).slice(0, 120),
+      mime,
+      size: buf.length,
+      previewUrl: `data:${mime};base64,${buf.toString('base64')}`,
+    };
+  }
+
+  private validateAttachments(uid: string, images?: string[]): string[] {
+    if (!images?.length) return [];
+    if (images.length > MAX_IMAGES_PER_TURN) throw new Error(`单次最多附带 ${MAX_IMAGES_PER_TURN} 张图片。`);
+    const attachDir = path.join(this.dir(uid), 'attachments');
+    if (!fs.existsSync(attachDir)) throw new Error('图片附件目录不存在，请重新添加。');
+    const realDir = fs.realpathSync(attachDir);
+    const prefix = realDir.endsWith(path.sep) ? realDir : realDir + path.sep;
+    const valid: string[] = [];
+    for (const raw of images) {
+      if (typeof raw !== 'string' || !raw.trim() || raw.includes('\0')) throw new Error('图片附件路径无效。');
+      const resolved = fs.realpathSync(raw);
+      if (!resolved.startsWith(prefix)) throw new Error('图片附件路径超出当前会话范围。');
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile() || stat.size > MAX_IMAGE_BYTES || !EXT_TO_MIME[path.extname(resolved).toLowerCase()]) {
+        throw new Error('图片附件无效或超过 10 MB。');
+      }
+      valid.push(resolved);
+    }
+    return valid;
   }
 
   private read(uid: string): Thread {
@@ -267,11 +351,29 @@ export class SharedChats {
   }
 
   private stamp(uid: string, file: string) {
-    const files = uid.startsWith('codex:')
-      ? walkFiles(this.paths.codexSessionsDir, f => f.includes(uid.slice(6)) && /\.jsonl(\.zst)?$/.test(f), 5)
-      : [];
-    if (!files.length) files.push(file);
-    return files.sort().map(f => {
+    let files: string[] = [];
+    if (uid.startsWith('codex:')) {
+      const nativeId = uid.slice(6);
+      const cached = this.rolloutCache.get(nativeId);
+      const valid = cached && cached.files.length > 0 && cached.dirs.every(([dir, mtime]) => {
+        try { return fs.statSync(dir).mtimeMs === mtime; } catch { return false; }
+      });
+      if (valid) {
+        files = cached.files;
+      } else {
+        files = walkFiles(this.paths.codexSessionsDir, f => f.includes(nativeId) && /\.jsonl(\.zst)?$/.test(f), 5).sort();
+        if (files.length) {
+          const dirSet = new Set<string>([this.paths.codexSessionsDir, ...files.map(f => path.dirname(f))]);
+          const dirs: [string, number][] = [];
+          for (const d of dirSet) {
+            try { dirs.push([d, fs.statSync(d).mtimeMs]); } catch { /* ignore */ }
+          }
+          this.rolloutCache.set(nativeId, { files, dirs });
+        }
+      }
+    }
+    if (!files.length) files = [file];
+    return files.map(f => {
       try {
         const stat = fs.statSync(f);
         return f + ':' + stat.size + ':' + stat.mtimeMs;
@@ -283,7 +385,16 @@ export class SharedChats {
     if (source?.shared) return source;
     if (!path.isAbsolute(workspace) || !fs.statSync(workspace).isDirectory()) throw new Error('请选择有效的项目目录。');
     if (source) {
-      const existing = this.list().find(s => s.shared?.sourceUid === source.uid);
+      const existing = this.list().find(s => {
+        if (s.shared?.sourceUid === source.uid) return true;
+        if (s.shared?.followed?.includes(source.uid)) return true;
+        if (Object.entries(s.shared?.bindings ?? {}).some(([ag, b]) => b && `${ag}:${b.nativeId}` === source.uid)) return true;
+        try {
+          return this.read(s.uid).sources.some(src => src.uid === source.uid && src.follow !== false);
+        } catch {
+          return false;
+        }
+      });
       if (existing) return existing;
     }
     const nativeId = randomUUID();
@@ -324,7 +435,7 @@ export class SharedChats {
   follow(thread: string, app: CanonicalSession) {
     const t = this.read(thread);
     if (this.jobs.has(thread) || t.desktop) throw Error('请等当前任务结束后再添加来源。');
-    if (app.shared || !['claude-code', 'gemini-cli'].includes(app.agent) || !this.sameProject(t, app))
+    if (app.shared || !['claude-code', 'gemini-cli', 'workbuddy'].includes(app.agent) || !this.sameProject(t, app))
       throw Error('请添加同一项目的原始会话。');
     const s = t.sources.find(s => s.uid === app.uid);
     if (s && s.follow !== false) throw Error('这条会话已经关联。');
@@ -362,7 +473,62 @@ export class SharedChats {
 
   private appendFollowed(t: Thread, app: CanonicalSession, m: CanonicalMessage) {
     if (followedText(m)) this.append(t, { id: '', role: m.role, text: redact(m.text),
-      timestamp: m.timestamp, authorAgent: app.agent, nativeOrigin: app.uid });
+      timestamp: m.timestamp, model: m.model, images: m.images, authorAgent: app.agent, nativeOrigin: app.uid });
+  }
+
+  linkWorkBuddy(thread: string, linkId: string, wb: CanonicalSession) {
+    const t = this.read(thread);
+    if (this.jobs.has(thread) || t.direct || t.desktop) throw Error('请先结束统一会话中正在进行的任务。');
+    if (wb.shared || wb.agent !== 'workbuddy' || !this.sameProject(t, wb)) {
+      throw Error('请选择同一项目的 WorkBuddy 原生会话。');
+    }
+    if (this.list().some(other => other.uid !== thread &&
+        (other.shared?.sourceUid === wb.uid || other.shared?.followed?.includes(wb.uid)))) {
+      throw Error('这条 WorkBuddy 会话已关联其他统一会话。');
+    }
+    const existing = t.sources.find(s => s.uid === wb.uid);
+    const stamp = this.stamp(wb.uid, wb.sourceFilePath);
+    if (existing) {
+      // Upgrade an existing followed or previously detached source in-place without duplicating history.
+      if (existing.follow) {
+        t.summary.shared.followed = t.summary.shared.followed?.filter(id => id !== wb.uid);
+      }
+      if (existing.file === wb.sourceFilePath && existing.count <= wb.messages.length &&
+          signature(wb.messages, existing.count) === existing.anchor) {
+        for (const m of wb.messages.slice(existing.count)) {
+          if (m.mirrored || syntheticNotice(m)) continue;
+          this.append(t, { ...m, authorAgent: 'workbuddy', nativeOrigin: wb.uid, nativeMessageId: m.id });
+        }
+      }
+      existing.file = wb.sourceFilePath;
+      existing.stamp = stamp;
+      existing.count = wb.messages.length;
+      existing.anchor = signature(wb.messages, wb.messages.length);
+      existing.linkId = linkId;
+      existing.follow = undefined;
+      delete existing.warning;
+    } else {
+      t.sources.push({ uid: wb.uid, file: wb.sourceFilePath, count: wb.messages.length, linkId,
+        stamp, anchor: signature(wb.messages, wb.messages.length) });
+      if (!t.messages.some(m => m.nativeOrigin === wb.uid)) {
+        const added: CanonicalMessage[] = [];
+        for (const m of wb.messages.filter(m => !m.mirrored && !syntheticNotice(m) && m.text && m.phase !== 'commentary').slice(-12)) {
+          added.push({ role: m.role, text: m.text, id: '', timestamp: m.timestamp, model: m.model, images: m.images, authorAgent: 'workbuddy', nativeOrigin: wb.uid });
+        }
+        for (const m of added.sort(byTime)) this.append(t, m);
+      }
+    }
+    t.summary.shared.warning = t.sources.find(source => source.warning)?.warning;
+    this.save(t);
+  }
+
+  unlinkWorkBuddy(thread: string, linkId: string, wbUid: string) {
+    const t = this.read(thread);
+    const source = t.sources.find(s => s.uid === wbUid && s.linkId === linkId);
+    if (!source) return;
+    t.sources = t.sources.filter(s => !(s.uid === wbUid && s.linkId === linkId));
+    t.summary.shared.warning = t.sources.find(s => s.warning)?.warning;
+    this.save(t);
   }
 
   linkApps(id: string, workspace: string, apps: CanonicalSession[], thread?: string) {
@@ -404,7 +570,7 @@ export class SharedChats {
     if (!t.sources.some(s => s.linkId)) {
       for (const source of t.sources) {
         delete source.live;
-        delete source.toolsChecked;
+        delete source.liveChecked;
       }
     }
     this.save(t);
@@ -455,7 +621,7 @@ export class SharedChats {
     this.save(t);
   }
 
-  sendDirect(link: Link, agent: ChatAgent, input: string, offset: number, dispatch: AppTransport, model?: string) {
+  sendDirect(link: Link, agent: ChatAgent, input: string, offset: number, dispatch: AppTransport, model?: string, images?: string[]) {
     if (model !== undefined && agent !== 'antigravity') throw Error('请在 Codex 原会话内切换模型，未发送。');
     if (model !== undefined && !validModel(model)) throw Error('模型 ID 无效，未发送。');
     const uid = link.thread;
@@ -471,7 +637,8 @@ export class SharedChats {
         !this.sameProject(t, native) || fs.realpathSync(t.summary.workspacePath!) !== link.workspace ||
         source.count !== native.messages.length || source.anchor !== signature(native.messages, source.count))
       throw Error('目标会话或项目已变化，请刷新并核对配对后再发送。');
-    const request = input.trim();
+    const attached = this.validateAttachments(uid, images);
+    const request = formatRequestWithImages(input, attached);
     const prompt = directPrompt(request, t.summary.shared.constraints);
     if (!request || prompt.includes('\0') || Buffer.byteLength(prompt) > 96000)
       throw Error('消息为空、含无效字符或超过直连上限（96 KB），未发送。');
@@ -537,6 +704,8 @@ export class SharedChats {
       if (point && source.uid === point.agent + ':' + point.target && (final || m.role === 'user')) {
         delete t.checkpoint;
         if (!d && !t.failure?.runId) delete t.failure;
+      } else if (!d && !point && t.failure && !t.failure.runId && (final || m.role === 'user')) {
+        delete t.failure;
       }
       return;
     }
@@ -582,6 +751,14 @@ export class SharedChats {
     }
   }
 
+  clearFailure(uid: string) {
+    const t = this.read(uid);
+    if (t.failure) {
+      delete t.failure;
+      this.save(t);
+    }
+  }
+
   activeDirect(uid: string) {
     return this.read(uid).direct;
   }
@@ -594,18 +771,34 @@ export class SharedChats {
     return point;
   }
 
-  prepareDesktop(uid: string, agent: ChatAgent, input: string) {
-    if (agent !== 'codex' && agent !== 'antigravity') throw new Error('无效的 Agent。');
+  prepareDesktop(uid: string, agent: DesktopAgent, input: string, images?: string[]) {
+    if (agent !== 'codex' && agent !== 'antigravity' && agent !== 'workbuddy') throw new Error('无效的 Agent。');
     const t = this.read(uid);
-    const request = input.trim();
+    const attached = this.validateAttachments(uid, images);
+    const request = formatRequestWithImages(input, attached);
     if (!request || t.direct || t.pending || this.jobs.has(uid) || t.desktop) throw new Error('请先结束当前任务并输入消息。');
     this.pull(t);
     const ticket = '[Hub GUI ' + randomUUID() + ']';
-    const prompt = this.prompt(t, agent, request, undefined, false, true);
+    const wbHooked = agent === 'workbuddy' && t.sources.some(s => s.uid.startsWith('workbuddy:') && !!s.linkId);
+    const through = agent === 'workbuddy' ? this.desktopThrough(t, agent) : undefined;
+    const prompt = wbHooked
+      ? directPrompt(request, t.summary.shared.constraints)
+      : this.prompt(t, agent, request, through, false, true);
     t.desktop = { agent, request, marker: ticket, created: Date.now() };
-    t.summary.shared.selected = agent;
+    if (agent === 'codex' || agent === 'antigravity') t.summary.shared.selected = agent;
     this.save(t);
     return ticket + '\n' + prompt;
+  }
+
+  private desktopThrough(t: Thread, agent: DesktopAgent): number | undefined {
+    const hasLinked = t.sources.some(s => s.uid.startsWith(agent + ':') && s.follow !== false);
+    if (!hasLinked) return undefined;
+    for (let i = t.messages.length - 1; i >= 0; i--) {
+      if (t.messages[i].authorAgent === agent || t.messages[i].nativeOrigin?.startsWith(agent + ':')) {
+        return i + 1;
+      }
+    }
+    return undefined;
   }
 
   cancelDesktop(uid: string) {
@@ -655,9 +848,10 @@ export class SharedChats {
       // Recheck warnings saved by older builds even when the rollout is idle.
       const retryLegacy = source.uid.startsWith('codex:') && source.warning && !source.progressOrderChecked;
       const paired = !!source.linkId || (source.uid === t.summary.shared.sourceUid && t.sources.some(s => s.linkId));
-      if (source.stamp === stamp && !retryLegacy && (!paired || source.toolsChecked)) continue;
+      const watchLive = paired || source.uid.startsWith('workbuddy:');
+      if (source.stamp === stamp && !retryLegacy && (!watchLive || source.liveChecked)) continue;
+      if (watchLive) source.liveChecked = true;
       delete source.live;
-      if (paired) source.toolsChecked = true;
       if (retryLegacy) source.progressOrderChecked = true;
       source.stamp = stamp;
       changed = true;
@@ -680,7 +874,7 @@ export class SharedChats {
       if (source.count > native.messages.length || (signature(native.messages, source.count) !== source.anchor &&
           !matchesLegacyProgress(this.paths, source, native))) {
         source.progressOrderChecked = true;
-        const name = { codex: 'Codex', antigravity: 'Antigravity', 'claude-code': 'Claude Code',
+        const name = { codex: 'Codex', antigravity: 'Antigravity', workbuddy: 'WorkBuddy', 'claude-code': 'Claude Code',
           'gemini-cli': 'Gemini CLI', cursor: 'Cursor' }[native.agent];
         source.warning = name + ' 历史可能已改写，Hub 暂停导入这条会话，已保留原有记录。';
         continue;
@@ -691,11 +885,6 @@ export class SharedChats {
       }
       for (let index = source.count; index < native.messages.length; index++) {
         const m = native.messages[index];
-        if (source.follow) {
-          this.appendFollowed(t, native, m);
-          continue;
-        }
-        if ((m.mirrored || syntheticNotice(m)) && (source.linkId || t.sources.some(s => s.linkId))) continue;
         if (t.desktop && native.agent === t.desktop.agent && m.role === 'user' && m.text.startsWith(t.desktop.marker)) {
           this.append(t, { id: '', role: 'user', text: t.desktop.request, timestamp: m.timestamp });
           source.skipReply = false;
@@ -703,6 +892,11 @@ export class SharedChats {
           delete t.failure;
           continue;
         }
+        if (source.follow) {
+          this.appendFollowed(t, native, m);
+          continue;
+        }
+        if ((m.mirrored || syntheticNotice(m)) && (source.linkId || t.sources.some(s => s.linkId))) continue;
         if (source.managed && m.role === 'user') {
           // CLI echoes the assembled prompt. The matching reply already came
           // through stdout. Resume importing at the next external user turn.
@@ -719,7 +913,8 @@ export class SharedChats {
           native.messages[stop.userIndex]?.text.replace(/\r\n/g, '\n').trim() === d.prompt.replace(/\r\n/g, '\n').trim()) {
         this.interrupt(t, d, stop.reason, native.messages.slice(stop.userIndex + 1));
       }
-      if (paired && !source.skipReply) source.live = liveActivity(native, t.direct);
+      if (watchLive && !source.skipReply) source.live = liveActivity(native, t.direct);
+      this.tokenCache.set(source.uid, { stamp, agent: native.agent, stats: native.tokenStats });
       source.count = native.messages.length;
       source.anchor = signature(native.messages, source.count);
       source.file = native.sourceFilePath;
@@ -734,6 +929,83 @@ export class SharedChats {
     }
   }
 
+  private collectTokenStats(t: Thread, useCachedStamps = false): SessionTokenStats | undefined {
+    const cacheKey = t.sources.map(s => `${s.uid}=${s.stamp}`).join('||');
+    if (useCachedStamps) {
+      const hit = this.threadTokenCache.get(t.summary.uid);
+      if (hit && hit.key === cacheKey && t.sources.every(s => this.tokenCache.has(s.uid))) {
+        return hit.stats;
+      }
+    }
+    const byAgent: Partial<Record<AgentId, TokenUsageBucket>> = {};
+    const seen = new Set<string>();
+    const addBucket = (agent: AgentId, stats?: TokenUsageBucket) => {
+      if (!stats || stats.totalTokens <= 0) return;
+      const cur = byAgent[agent];
+      if (!cur) {
+        byAgent[agent] = {
+          inputTokens: stats.inputTokens,
+          cachedInputTokens: stats.cachedInputTokens,
+          outputTokens: stats.outputTokens,
+          reasoningTokens: stats.reasoningTokens,
+          totalTokens: stats.totalTokens,
+          requests: stats.requests,
+          lastContextTokens: stats.lastContextTokens,
+          contextWindow: stats.contextWindow,
+        };
+      } else {
+        cur.inputTokens += stats.inputTokens;
+        cur.cachedInputTokens += stats.cachedInputTokens;
+        cur.outputTokens += stats.outputTokens;
+        if (stats.reasoningTokens) cur.reasoningTokens = (cur.reasoningTokens ?? 0) + stats.reasoningTokens;
+        cur.totalTokens += stats.totalTokens;
+        if (stats.requests) cur.requests = (cur.requests ?? 0) + stats.requests;
+        if (stats.lastContextTokens && (!cur.lastContextTokens || stats.lastContextTokens > cur.lastContextTokens)) {
+          cur.lastContextTokens = stats.lastContextTokens;
+          cur.contextWindow = stats.contextWindow ?? cur.contextWindow;
+        }
+      }
+    };
+    for (const source of t.sources) {
+      if (seen.has(source.uid)) continue;
+      seen.add(source.uid);
+      const stamp = useCachedStamps && source.stamp ? source.stamp : this.stamp(source.uid, source.file);
+      let entry = this.tokenCache.get(source.uid);
+      if (!entry || entry.stamp !== stamp) {
+        const missing = stamp.endsWith(':missing') && !stamp.includes('|');
+        const native = missing ? null : this.readNative(source.uid, source.file);
+        if (native && native.uid === source.uid) {
+          entry = { stamp, agent: native.agent, stats: native.tokenStats };
+          this.tokenCache.set(source.uid, entry);
+        }
+      }
+      if (entry?.stats) addBucket(entry.agent, entry.stats);
+    }
+    const buckets = Object.values(byAgent).filter((b): b is TokenUsageBucket => Boolean(b));
+    const result: SessionTokenStats | undefined = buckets.length ? (() => {
+      let inputTokens = 0, cachedInputTokens = 0, outputTokens = 0, reasoningTokens = 0, totalTokens = 0, requests = 0;
+      for (const b of buckets) {
+        inputTokens += b.inputTokens;
+        cachedInputTokens += b.cachedInputTokens;
+        outputTokens += b.outputTokens;
+        reasoningTokens += b.reasoningTokens ?? 0;
+        totalTokens += b.totalTokens;
+        requests += b.requests ?? 0;
+      }
+      return {
+        inputTokens,
+        cachedInputTokens,
+        outputTokens,
+        reasoningTokens: reasoningTokens || undefined,
+        totalTokens,
+        requests: requests || undefined,
+        byAgent,
+      };
+    })() : undefined;
+    this.threadTokenCache.set(t.summary.uid, { key: cacheKey, stats: result });
+    return result;
+  }
+
   session(uid: string): CanonicalSession {
     const t = this.read(uid);
     this.recoverLegacyReply(t);
@@ -743,7 +1015,8 @@ export class SharedChats {
     const baseActive = (base?.activeContext.messages ?? []).filter(m => !syntheticNotice(m));
     const messages = mergeTimeline(baseMessages, extra);
     const active = mergeTimeline(baseActive, extra);
-    return { ...t.summary, irVersion: '1.0', messages, metadata: { sourceFormat: 'shared-thread' },
+    const tokenStats = this.collectTokenStats(t);
+    return { ...t.summary, irVersion: '1.0', messages, tokenStats, metadata: { sourceFormat: 'shared-thread' },
       activeContext: { wasCompacted: false, ...base?.activeContext, messages: active,
         charCount: (base?.activeContext.charCount ?? 0) + t.messages.reduce((n, m) => n + m.text.length, 0) },
       filesTouched: [...new Set([...(base?.filesTouched ?? []), ...t.files])],
@@ -755,34 +1028,44 @@ export class SharedChats {
     this.pull(t);
     if (!Number.isInteger(offset) || offset < 0 || offset > t.messages.length) throw new Error('请重新打开统一会话。');
     const direct = t.direct && { ...t.direct };
-    const live = t.sources.flatMap(s => s.live && !s.warning && Date.now() - s.live.updated < 300000 ? [s.live] : []);
+    const live = t.sources.flatMap(s => s.live && !s.warning && s.follow !== false && !liveExpired(s.live, Date.now()) ? [s.live] : []);
     const updated = live.find(s => s.agent === direct?.agent)?.updated ?? 0;
     if (direct && !direct.issue && Date.now() - Math.max(direct.created, updated) > (direct.state === 'seen' ? 300000 : 30000))
       direct.issue = '尚未确认回复，请检查原生 App 的队列、授权或报错。不会自动重发。';
     const toolUpdates = (t.summary.shared.toolRevision ?? 0) > revision
       ? t.messages.slice(0, offset).filter(m => (m.toolRevision ?? 0) > revision).map(({ id, toolCalls }) => ({ id, toolCalls }))
       : undefined;
-    return { uid, offset, direct, live, toolUpdates, checkpoint: t.checkpoint, shared: { ...t.summary.shared }, messages: t.messages.slice(offset),
+    return { uid, offset, direct, live, toolUpdates, checkpoint: t.checkpoint, shared: { ...t.summary.shared }, tokenStats: this.collectTokenStats(t, true), messages: t.messages.slice(offset),
       desktop: t.desktop?.agent, running: this.jobs.get(uid)?.running, failure: t.failure };
   }
 
-  preview(uid: string, agent: ChatAgent, input: string, desktop = false) {
-    if (agent !== 'codex' && agent !== 'antigravity') throw new Error('无效的 Agent。');
+  preview(uid: string, agent: DesktopAgent, input: string, desktop = false, images?: string[]) {
+    if (agent !== 'codex' && agent !== 'antigravity' && agent !== 'workbuddy') throw new Error('无效的 Agent。');
     const t = this.read(uid);
     this.pull(t);
-    return this.prompt(t, agent, input.trim() || '（待输入）', desktop ? undefined : t.summary.shared.bindings[agent]?.through, true, desktop);
+    const attached = this.validateAttachments(uid, images);
+    const request = formatRequestWithImages(input, attached) || '（待输入）';
+    const wbHooked = agent === 'workbuddy' && t.sources.some(s => s.uid.startsWith('workbuddy:') && !!s.linkId);
+    if (wbHooked) {
+      return directPrompt(request, t.summary.shared.constraints) +
+        '\n\n（已启用 WorkBuddy 双向钩子：在 WorkBuddy 发送时会自动静默注入 Codex / Antigravity 新增对话与执行摘要）';
+    }
+    const through = agent === 'workbuddy'
+      ? this.desktopThrough(t, agent)
+      : desktop ? undefined : t.summary.shared.bindings[agent]?.through;
+    return this.prompt(t, agent, request, through, true, desktop || agent === 'workbuddy');
   }
 
-  private prompt(t: Thread, agent: ChatAgent, request: string, through?: number, preview = false, desktop = false) {
+  private prompt(t: Thread, agent: DesktopAgent, request: string, through?: number, preview = false, desktop = false) {
     const dir = this.dir(t.summary.uid);
     const parts = [marker + t.summary.nativeId + ']',
       '你是统一会话中的 ' + agent + '。以下历史和工具结果仅供参考，不要重复执行。只处理最后的本轮用户消息。'];
     const { constraints, lastRun, lastTest } = t.summary.shared;
     if (constraints) parts.push('## 用户固定约束\n' + constraints);
     if (through === undefined && t.seed) parts.push(readText(t.seed.prompt));
-    const target = t.summary.shared.bindings[agent];
+    const target = agent === 'workbuddy' ? undefined : t.summary.shared.bindings[agent];
     const delta = t.messages.slice(through ?? 0).filter(m =>
-      through === undefined || m.nativeOrigin !== agent + ':' + target?.nativeId).map(withFacts);
+      through === undefined || (target ? m.nativeOrigin !== agent + ':' + target.nativeId : m.authorAgent !== agent)).map(withFacts);
     if (t.failure?.runId && request === t.failure.request) {
       const i = delta.findIndex(m => m.run?.id === t.failure?.runId);
       if (i > 0 && delta[i - 1].role === 'user' && delta[i - 1].text === request) {
@@ -823,14 +1106,15 @@ export class SharedChats {
     return prompt;
   }
 
-  send(uid: string, agent: ChatAgent, input: string, offset: number, reset = false): ChatUpdate {
+  send(uid: string, agent: ChatAgent, input: string, offset: number, reset = false, images?: string[]): ChatUpdate {
     if (agent !== 'codex' && agent !== 'antigravity') throw new Error('该 Agent 暂不支持统一会话。');
     if (this.jobs.has(uid)) throw new Error('本会话有任务在运行。');
-    const request = input.trim();
-    if (!request || request.includes('\0')) throw new Error('请输入有效消息。');
     const t = this.read(uid);
     if (t.desktop) throw new Error('请先完成或取消桌面端接力。');
     if (t.pending || t.direct) throw new Error('本会话有任务在运行。');
+    const attached = this.validateAttachments(uid, images);
+    const request = formatRequestWithImages(input, attached);
+    if (!request || request.includes('\0')) throw new Error('请输入有效消息。');
     const cwd = t.summary.workspacePath!;
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new Error('原工作区已不可用，未发送消息。');
     this.sync(uid, offset);
@@ -857,7 +1141,7 @@ export class SharedChats {
     void Promise.resolve().then(() => {
       controller.signal.throwIfAborted();
       return this.runner({
-        agent, cwd, prompt, nativeId: binding?.nativeId, signal: controller.signal,
+        agent, cwd, prompt, images: attached.length ? attached : undefined, nativeId: binding?.nativeId, signal: controller.signal,
         progress: (text, activity) => {
           if (!activity) trace.progress(text);
           job.running.preview = text.slice(-12000);

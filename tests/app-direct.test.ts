@@ -8,7 +8,9 @@ import { setTimeout as wait } from 'node:timers/promises';
 import test, { type TestContext } from 'node:test';
 import { SessionHubRegistry } from '../src/core/registry';
 import { AppDirect, parseModels } from '../src/core/app-direct';
+import { liveExpired, liveState } from '../src/shared/live-progress';
 import { component, readDelivery, ttl } from '../src/core/app-sidecar';
+import { chatArgs } from '../src/core/chat-runner';
 import type { AppDelivery } from '../src/shared/types';
 
 const line = (row: object) => JSON.stringify(row) + '\n';
@@ -376,5 +378,129 @@ test('原生窗口发起的任务会显示，归档式旧进度、结束事件�
   fs.appendFileSync(ag,work(new Date().toISOString()));
   assert.equal(chats.sync(uid,0).live?.[0].agent,'antigravity');
   reg.bridge.disconnect(link.id);
+  assert.deepEqual(chats.sync(uid,0).live,[]);
+});
+
+test('停止等待产生的旧提示在原会话继续对话后自动清除，也可手动关闭', async t => {
+  const { chats, uid, ag, link } = setup(t);
+  const d = chats.sendDirect(link, 'antigravity', '第一次提问', 0, accept).direct!;
+  await wait(5);
+  // First seen, then another user prompt arrives in the native app → state becomes unknown.
+  fs.appendFileSync(ag, agRow('USER_INPUT', '第一次提问') + agRow('USER_INPUT', '原生补发'));
+  assert.equal(chats.sync(uid, 0).direct?.state, 'unknown');
+  chats.dismissDirect(uid, d.id);
+  const stuck = chats.sync(uid, 0);
+  assert.equal(stuck.direct, undefined);
+  assert.equal(stuck.checkpoint, undefined);
+  assert.match(stuck.failure?.error ?? '', /已停止等待/);
+  // Subsequent native final reply automatically clears the stale warning.
+  fs.appendFileSync(ag, agRow('PLANNER_RESPONSE', '已经继续回复'));
+  assert.equal(chats.sync(uid, 0).failure, undefined);
+  // Manual clearFailure dismisses a saved failure notice cleanly.
+  const d2 = chats.sendDirect(link, 'antigravity', '第二次提问', 0, async () => 'rejected').direct!;
+  await wait(5);
+  assert.ok(d2);
+  assert.ok(chats.sync(uid, 0).failure);
+  chats.clearFailure(uid);
+  assert.equal(chats.sync(uid, 0).failure, undefined);
+});
+
+test('图片附件落盘于会话目录、拒绝越权路径，并随直连与 Codex CLI 参数正确传递', async t => {
+  const { chats, uid, link, home } = setup(t);
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6bQAAAAASUVORK5CYII=';
+  const saved = chats.saveAttachment(uid, 'shot.png', tinyPng);
+  assert.ok(fs.existsSync(saved.path));
+  assert.equal(saved.mime, 'image/png');
+
+  // Reject path outside this thread's attachments directory
+  const outside = path.join(home, 'evil.png');
+  fs.writeFileSync(outside, Buffer.from('x'));
+  assert.throws(() => chats.sendDirect(link, 'antigravity', '看看', 0, accept, undefined, [outside]), /超出当前会话范围/);
+
+  // Image-only send via App Direct succeeds and embeds attachment marker
+  const d = chats.sendDirect(link, 'antigravity', '', 0, accept, undefined, [saved.path]).direct!;
+  assert.match(d.prompt, /请查看附带图片/);
+  assert.match(d.prompt, /\[Hub 图片附件\]/);
+  assert.ok(d.prompt.includes(saved.path));
+
+  // Codex CLI args attach -i natively for both exec and resume
+  const execArgs = chatArgs('codex', '检查截图', undefined, [saved.path]);
+  assert.deepEqual(execArgs.slice(-3), ['-i', saved.path, '-']);
+  const resumeArgs = chatArgs('codex', '继续检查', 'thread-123', [saved.path]);
+  assert.deepEqual(resumeArgs.slice(-5), ['resume', 'thread-123', '-i', saved.path, '-']);
+});
+
+test('Antigravity 权限提示区分字符串标记、已启动和最终返回，保留有用的命令预览', t => {
+  const { chats, uid, ag, link } = setup(t);
+  const since = Date.now() - 360_000;
+  const created_at = new Date(since).toISOString();
+  chats.sendDirect(link,'antigravity','检查项目',0,accept);
+  fs.appendFileSync(ag,line({type:'USER_INPUT',content:'检查项目',created_at}) +
+    line({type:'PLANNER_RESPONSE',created_at,tool_calls:[{name:'run_command',args:{
+      BypassSandbox:'true',toolSummary:'检查项目脚本',CommandLine:'npm test --token secret_value\nnot-displayed',
+    }},{name:'read_file',args:{Path:'src/index.ts'}}]}));
+  const first = chats.sync(uid,0);
+  const live = first.live![0];
+  assert.equal(live.pending,2);
+  assert.equal(live.wait?.title,'检查项目脚本');
+  assert.equal(live.wait?.since,since);
+  assert.match(live.wait!.command!,/npm test/);
+  assert.doesNotMatch(JSON.stringify(live),/secret_value|not-displayed/);
+  assert.equal(liveState(live,since+5999).attention,false);
+  assert.equal(liveState(live,since+6000).label,'可能需要确认');
+  assert.equal(liveState(live,Date.now()).detail?.kind,'permission');
+  assert.equal(liveExpired(live,since+1800000),true);
+  fs.appendFileSync(ag,line({type:'GENERIC',status:'RUNNING',created_at:new Date().toISOString()}));
+  const running = chats.sync(uid,first.shared.count);
+  assert.equal(running.live?.[0].wait?.kind,'command');
+  assert.equal(liveState(running.live![0],Date.now()).attention,false);
+  assert.equal(running.toolUpdates?.at(-1)?.toolCalls?.[0].execution,'running');
+  fs.appendFileSync(ag,line({type:'GENERIC',status:'DONE'})+agRow('PLANNER_RESPONSE','结束'));
+  assert.deepEqual(chats.sync(uid,0).live,[]);
+});
+
+test('仅展示待回答的原生提问，对端回答后卡片自动消失', t => {
+  const { chats, uid, ag, link } = setup(t);
+  chats.sendDirect(link,'antigravity','开始',0,accept);
+  fs.appendFileSync(ag,agRow('USER_INPUT','开始')+line({type:'PLANNER_RESPONSE',tool_calls:[
+    {name:'ask_question',id:'q',args:{Question:'选一个环境',Options:['本地',{label:'集成测试'}]}},
+    {name:'run_command',id:'r',args:{CommandLine:'npm test',BypassSandbox:false}}
+  ]}));
+  const first = chats.sync(uid,0).live![0];
+  assert.equal(liveState(first,Date.now()).label,'等待回答');
+  assert.deepEqual(first.wait?.options,['本地','集成测试']);
+  fs.appendFileSync(ag,line({type:'TOOL_RESPONSE',tool_call_id:'q',content:'本地'}));
+  const next = chats.sync(uid,0).live![0];
+  assert.equal(next.wait?.kind,'command');
+  assert.equal(liveState(next,next.wait!.since+14999).detail,undefined);
+  assert.equal(liveState(next,next.wait!.since+15000).detail?.command,'npm test');
+  assert.equal(liveState(next,next.updated+90001).label,'等待新进度');
+  fs.appendFileSync(ag,line({type:'TOOL_RESULT',tool_call_id:'r',exit_code:0}));
+  assert.equal(chats.sync(uid,0).live![0].wait,undefined);
+});
+
+test('Codex 以工具的实际开始时间计时，不从脚本文字或历史命令推测审批', t => {
+  const { chats, uid, cx, link } = setup(t);
+  const since = Date.now();
+  const call = (payload: object) => line({type:'response_item',timestamp:new Date(since).toISOString(),payload});
+  chats.sendDirect(link,'codex','继续工作',0,accept);
+  fs.appendFileSync(cx,cxRow('user','继续工作')+cxRow('assistant','执行中','commentary')+
+    call({type:'custom_tool_call',call_id:'other',name:'exec',input:'// sandbox_permissions: "require_escalated"' }));
+  assert.equal(chats.sync(uid,0).live![0].wait,undefined);
+  fs.appendFileSync(cx,call({type:'function_call',call_id:'e',name:'exec_command',arguments:JSON.stringify({
+    cmd:'npm run build',sandbox_permissions:'require_escalated',justification:'构建项目'
+  })}));
+  const first = chats.sync(uid,0).live![0];
+  assert.equal(first.wait?.since,since);
+  assert.equal(first.wait?.kind,'permission');
+  assert.equal(first.wait?.title,'构建项目');
+  fs.appendFileSync(cx,call({type:'function_call_output',call_id:'e',output:'done'}) +
+    call({type:'function_call',call_id:'q',name:'request_user_input',arguments:JSON.stringify({
+      questions:[{question:'保存吗？',options:[{label:'保存'},{label:'取消'}]}]
+    })}));
+  const question = chats.sync(uid,0).live![0];
+  assert.equal(question.wait?.title,'保存吗？');
+  assert.deepEqual(question.wait?.options,['保存','取消']);
+  fs.appendFileSync(cx,event('turn_aborted',{}));
   assert.deepEqual(chats.sync(uid,0).live,[]);
 });

@@ -21,13 +21,13 @@ const TOOLS = [
   {
     name: 'list_sessions',
     description:
-      'List recent local AI coding agent sessions across Codex, Antigravity, Claude Code, Gemini CLI, and Cursor via the unified Canonical IR layer.',
+      'List recent local AI coding agent sessions across Codex, Antigravity, WorkBuddy, Claude Code, Gemini CLI, and Cursor via the unified Canonical IR layer.',
     inputSchema: {
       type: 'object',
       properties: {
         agent: {
           type: 'string',
-          description: 'Optional filter: all, codex, antigravity, claude-code, gemini-cli, cursor',
+          description: 'Optional filter: all, codex, antigravity, workbuddy, claude-code, gemini-cli, cursor',
         },
         limit: {
           type: 'number',

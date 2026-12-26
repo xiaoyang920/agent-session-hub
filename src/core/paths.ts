@@ -16,6 +16,9 @@ export interface PlatformPaths {
   claudeProjectsDir: string;
   geminiCliTmpDir: string;
   cursorStorageDir: string;
+  workbuddyDir: string;
+  workbuddyProjectsDir: string;
+  workbuddyDbPath: string;
 }
 
 export function resolvePlatformPaths(customHome?: string): PlatformPaths {
@@ -42,6 +45,9 @@ export function resolvePlatformPaths(customHome?: string): PlatformPaths {
     claudeProjectsDir: path.join(home, '.claude', 'projects'),
     geminiCliTmpDir: path.join(home, '.gemini', 'tmp'),
     cursorStorageDir,
+    workbuddyDir: path.join(home, '.workbuddy'),
+    workbuddyProjectsDir: path.join(home, '.workbuddy', 'projects'),
+    workbuddyDbPath: path.join(home, '.workbuddy', 'workbuddy.db'),
   };
 }
 

@@ -1,19 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ChatAgent } from '../shared/ir';
+import type { DesktopAgent } from '../shared/ir';
 import type { PlatformPaths } from './paths';
 import { walkFiles } from './paths';
 import { launchDesktopApp } from './launcher';
 import { ANTIGRAVITY_DESKTOP_APPS } from './adapters/antigravity';
+import { WORKBUDDY_DESKTOP_APPS } from './adapters/workbuddy';
 
 export interface DesktopTicket {
-  agent: ChatAgent;
+  agent: DesktopAgent;
   marker: string;
   request: string;
   created: number;
 }
 
-export function openDesktop(agent: ChatAgent) {
+export function openDesktop(agent: DesktopAgent) {
+  if (agent === 'workbuddy') return launchDesktopApp(WORKBUDDY_DESKTOP_APPS);
   return launchDesktopApp(agent === 'antigravity' ? ANTIGRAVITY_DESKTOP_APPS : {
     darwin: ['/Applications/Codex.app', '~/Applications/Codex.app', '/Applications/ChatGPT.app', '~/Applications/ChatGPT.app'],
     win32: ['%LOCALAPPDATA%\\Programs\\Codex\\Codex.exe', '%LOCALAPPDATA%\\Programs\\ChatGPT\\ChatGPT.exe'],
@@ -27,11 +29,22 @@ export function agyLogs(root: string) {
     .map(d => ({ uid: 'antigravity:' + d.name, file: path.join(root, d.name, '.system_generated', 'logs', 'transcript.jsonl') }));
 }
 
+function wbLogs(root: string) {
+  return walkFiles(
+    root,
+    f => f.endsWith('.jsonl') && !f.includes('__workbuddy_cli_host__') && !f.includes('workbuddy-host-cli'),
+    3
+  ).map(file => ({ file, uid: 'workbuddy:' + path.basename(file, '.jsonl') }));
+}
+
 // Only consider changed local files containing the exact random ticket.
 // The caller also checks the normalized user message before importing anything.
 export function desktopCandidates(paths: PlatformPaths, ticket: DesktopTicket) {
-  const files = ticket.agent === 'antigravity' ? agyLogs(paths.antigravityBrainDir) :
-    walkFiles(paths.codexSessionsDir, f => f.endsWith('.jsonl'), 5).map(file => ({ file, uid: '' }));
+  const files = ticket.agent === 'antigravity'
+    ? agyLogs(paths.antigravityBrainDir)
+    : ticket.agent === 'workbuddy'
+      ? wbLogs(paths.workbuddyProjectsDir)
+      : walkFiles(paths.codexSessionsDir, f => f.endsWith('.jsonl'), 5).map(file => ({ file, uid: '' }));
   const matches: { file: string; uid: string }[] = [];
   for (const { file, uid } of files) {
     let fd: number | undefined;

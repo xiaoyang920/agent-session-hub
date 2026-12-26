@@ -12,6 +12,8 @@ import {
   type CanonicalSession,
   type CanonicalSessionSummary,
   type CanonicalToolCall,
+  type SessionTokenStats,
+  type TokenUsageBucket,
 } from '../../shared/ir';
 import type { HandoffOptions, HandoffResult } from '../../shared/types';
 import {
@@ -266,6 +268,11 @@ export class AntigravityAdapter implements AgentAdapter {
     let wasCompacted = false;
     let lastCheckpointSummary: string | undefined;
     let lastCheckpointMsgIdx = 0;
+    let agUncachedInput = 0;
+    let agCachedInput = 0;
+    let agOutput = 0;
+    let agRequests = 0;
+    let lastContextTokens: number | undefined;
 
     const turn = new NativeTurn();
     let pendingTools: CanonicalToolCall[] = [];
@@ -287,7 +294,9 @@ export class AntigravityAdapter implements AgentAdapter {
       if (!summaryOnly) turn.antigravity(obj);
       if (type === 'GENERIC' && pendingTools.length) {
         const call = pendingTools.shift()!;
-        call.execution = obj.status === 'ERROR' || obj.status === 'FAILED' || !!Number(obj.exit_code) ? 'failed' : 'completed';
+        if (obj.status === 'RUNNING' && obj.exit_code == null) call.execution = 'running';
+        else call.execution = ['ERROR', 'FAILED', 'CANCELED', 'CANCELLED'].includes(String(obj.status)) ||
+          !!Number(obj.exit_code) ? 'failed' : 'completed';
         if (Number.isInteger(obj.exit_code) && call.kind === 'shell_run') attachResult(call, 'exit code: ' + obj.exit_code);
       } else if (type === 'TOOL_RESPONSE' || type === 'TOOL_RESULT') {
         const id = obj.tool_call_id ?? obj.call_id;
@@ -327,6 +336,16 @@ export class AntigravityAdapter implements AgentAdapter {
       } else if (type === 'PLANNER_RESPONSE') {
         if (typeof obj.model === 'string' && obj.model) {
           model = obj.model;
+        }
+        const rawIn = typeof obj.input_tokens === 'number' && obj.input_tokens > 0 ? obj.input_tokens : 0;
+        const rawCache = typeof obj.cache_read_tokens === 'number' && obj.cache_read_tokens > 0 ? obj.cache_read_tokens : 0;
+        const rawOut = typeof obj.output_tokens === 'number' && obj.output_tokens > 0 ? obj.output_tokens : 0;
+        if (rawIn || rawCache || rawOut) {
+          agUncachedInput += rawIn;
+          agCachedInput += rawCache;
+          agOutput += rawOut;
+          agRequests++;
+          if (rawIn + rawCache > 0) lastContextTokens = rawIn + rawCache;
         }
         const text = typeof obj.content === 'string' ? obj.content.trim() : '';
         const rawTools = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
@@ -414,6 +433,21 @@ export class AntigravityAdapter implements AgentAdapter {
       charCount: activeChars,
     };
 
+    const totalInput = agUncachedInput + agCachedInput;
+    const totalTokens = totalInput + agOutput;
+    let tokenStats: SessionTokenStats | undefined;
+    if (totalTokens > 0) {
+      const bucket: TokenUsageBucket = {
+        inputTokens: totalInput,
+        cachedInputTokens: agCachedInput,
+        outputTokens: agOutput,
+        totalTokens,
+        requests: agRequests || undefined,
+        lastContextTokens,
+      };
+      tokenStats = { ...bucket, byAgent: { antigravity: bucket } };
+    }
+
     return {
       summary,
       session: {
@@ -421,6 +455,8 @@ export class AntigravityAdapter implements AgentAdapter {
         interruption: turn.interruption,
         irVersion: '1.0',
         messages,
+        sourceUsage: lastContextTokens ? { tokens: lastContextTokens } : undefined,
+        tokenStats,
         activeContext,
         filesTouched: [...filesTouched],
         commandsRun: [...commandsRun],

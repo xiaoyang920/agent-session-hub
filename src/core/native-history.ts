@@ -9,7 +9,7 @@ export interface HistoryLine {
 export type HistoryTurn = HistoryLine[];
 
 const names: Record<AgentId, string> = {
-  codex: 'Codex', antigravity: 'Antigravity', 'claude-code': 'Claude Code',
+  codex: 'Codex', antigravity: 'Antigravity', workbuddy: 'WorkBuddy', 'claude-code': 'Claude Code',
   'gemini-cli': 'Gemini CLI', cursor: 'Cursor',
 };
 const notice = /^(?:【Session Hub · 来自 |\[Session Hub (?:· |\/ app history\])|\[Hub GUI |::browser-complete\{|<(?:hook_context|send_user_message_question_reply|turn_aborted)>)/;

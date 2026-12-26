@@ -349,3 +349,129 @@ test('初次配对只取最近任务的工具摘要，下一次没有变化时�
   assert.doesNotMatch(first, /old.ts/);
   assert.deepEqual(invoke(gravity), {});
 });
+
+test('WorkBuddy 三端双向钩子互通：安全合并 settings.json、双向传递工具摘要与静默回执，移除后还原配置', async t => {
+  const { home, reg, c, a, codex, gravity, invoke, read } = setup(t);
+  const wbId = '6f621f95-5ce4-4a82-b445-265e9ac8d6ef';
+  const wbFile = path.join(reg.paths.workbuddyProjectsDir, 'demo', wbId + '.jsonl');
+  const wbSettings = path.join(reg.paths.workbuddyDir, 'settings.json');
+  fs.mkdirSync(path.dirname(wbFile), { recursive: true });
+  const existingSessionEnd = {
+    hooks: [{ type: 'command', command: '/usr/bin/env node /tmp/tokentracker.cjs --source=workbuddy' }],
+  };
+  fs.writeFileSync(wbSettings, JSON.stringify({
+    sandbox: { enabled: true },
+    hooks: { SessionEnd: [existingSessionEnd] },
+  }, null, 2));
+  fs.writeFileSync(wbFile, [
+    row({ id: 'u0', type: 'message', role: 'user', timestamp: Date.now() - 2000, cwd: home,
+      content: [{ type: 'input_text', text: '<user_query>WorkBuddy 初始问题</user_query>' }] }),
+    row({ id: 'a0', type: 'message', role: 'assistant', timestamp: Date.now() - 1000, cwd: home,
+      providerData: { model: 'minimax-m4' },
+      content: [{ type: 'output_text', text: 'WorkBuddy 初始回复' }] }),
+  ].join(''));
+
+  // Pair Codex <-> Antigravity first, then follow WorkBuddy, then upgrade in-place to 3-way hooks
+  const [pair] = reg.bridge.connect(c, a);
+  reg.refreshIndex();
+  reg.followSource(pair.thread, 'workbuddy:' + wbId, true);
+  const beforeMsgs = reg.getSession(pair.thread)!.messages.filter(m => m.nativeOrigin === 'workbuddy:' + wbId).length;
+  assert.equal(beforeMsgs, 2);
+
+  const [paired3] = reg.linkWorkBuddy(pair.id, 'workbuddy:' + wbId);
+  assert.equal(paired3.workbuddy?.id, wbId);
+  assert.ok(paired3.status.workbuddy?.pending && paired3.status.workbuddy.pending > 0);
+  // In-place upgrade must not duplicate WorkBuddy messages
+  const afterMsgs = reg.getSession(pair.thread)!.messages.filter(m => m.nativeOrigin === 'workbuddy:' + wbId).length;
+  assert.equal(afterMsgs, 2);
+
+  // ~/.workbuddy/settings.json preserves sandbox + SessionEnd and adds UserPromptSubmit + backup
+  const cfg = read(wbSettings);
+  assert.deepEqual(cfg.sandbox, { enabled: true });
+  assert.deepEqual(cfg.hooks.SessionEnd, [existingSessionEnd]);
+  assert.equal(cfg.hooks.UserPromptSubmit.length, 1);
+  assert.ok(fs.existsSync(wbSettings + '.before-session-hub'));
+
+  const wbCmd = cfg.hooks.UserPromptSubmit[0].hooks[0].command;
+  const invokeWb = (event: object) =>
+    JSON.parse(execSync(wbCmd, { cwd: home, input: JSON.stringify(event), encoding: 'utf8', timeout: 4000 }));
+  const wbEvent = { hook_event_name: 'UserPromptSubmit', session_id: wbId, cwd: home, transcript_path: wbFile, prompt: '继续' };
+
+  // Internal continuations must be ignored
+  assert.deepEqual(invokeWb({ ...wbEvent, is_internal_continuation: true }), {});
+
+  // First WorkBuddy turn receives BOTH Codex & Antigravity seeds cleanly
+  const wbFirst = invokeWb(wbEvent);
+  assert.equal(wbFirst.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+  const wbCtx = wbFirst.hookSpecificOutput.additionalContext;
+  assert.match(wbCtx, /来自 Codex 与 Antigravity/);
+  assert.match(wbCtx, /已完成界面/);
+  assert.match(wbCtx, /登录已修好/);
+  assert.doesNotMatch(wbCtx, /private/);
+  // Second call without new peer messages is a no-op
+  assert.deepEqual(invokeWb(wbEvent), {});
+
+  // Simulate WorkBuddy writing the injected hook reminder + a new turn with tool calls
+  const wbBatch = reg.bridge.list()[0].status.workbuddy!.batch!;
+  fs.appendFileSync(wbFile, [
+    row({
+      id: 'u1', type: 'message', role: 'user', timestamp: Date.now(), cwd: home,
+      content: [{
+        type: 'input_text',
+        text: `<system-reminder data-role="hook">${wbCtx}</system-reminder>\n<user_query>检查 WorkBuddy 单测</user_query>`,
+      }],
+    }),
+    row({
+      id: 'fc1', type: 'function_call', timestamp: Date.now() + 10, cwd: home,
+      callId: 'wb_c1', name: 'Bash', arguments: JSON.stringify({ command: 'npm test' }),
+    }),
+    row({
+      id: 'fcr1', type: 'function_call_result', timestamp: Date.now() + 20, cwd: home,
+      callId: 'wb_c1', name: 'Bash', status: 'completed', output: { type: 'text', text: 'ok\nExit Code: 0' },
+    }),
+    row({
+      id: 'a1', type: 'message', role: 'assistant', timestamp: Date.now() + 30, cwd: home,
+      providerData: { model: 'deepseek-v4.1-flash' },
+      content: [{ type: 'output_text', text: `WorkBuddy 验证通过 (${wbBatch})` }],
+    }),
+  ].join(''));
+
+  // Receipt verification recognizes WorkBuddy hook recording & reply
+  const wbStatus = reg.bridge.list()[0].status.workbuddy!;
+  assert.equal(wbStatus.recorded, true);
+  assert.equal(wbStatus.replied, true);
+
+  // Both Codex and Antigravity receive WorkBuddy's turn & tool summary without looping hook context!
+  const cxNext = invoke(codex).hookSpecificOutput.additionalContext;
+  assert.match(cxNext, /WorkBuddy/);
+  assert.match(cxNext, /检查 WorkBuddy 单测/);
+  assert.match(cxNext, /npm test/);
+  assert.match(cxNext, /WorkBuddy 验证通过/);
+  assert.doesNotMatch(cxNext, /已完成界面/);
+
+  const agNext = invoke(gravity).injectSteps[0].systemMessage.systemMessage;
+  assert.match(agNext, /WorkBuddy/);
+  assert.match(agNext, /检查 WorkBuddy 单测/);
+  assert.match(agNext, /npm test/);
+
+  // HistoryPanel serves all 3 agents in merged timeline
+  const adapter = reg.getAdapter('antigravity')!;
+  const origRead = adapter.readSession.bind(adapter);
+  adapter.readSession = (...args) => ({ ...origRead(...args)!, workspacePath: home });
+  const server = new HistoryPanel(reg, home);
+  await server.start(0);
+  t.after(() => server.close());
+  const url = new URL(server.url(pair.id));
+  const res = await fetch(url.origin + '/history', { headers: { 'X-Session-Link': url.hash.slice(1) } });
+  const panelJson = await res.json() as { rows: Array<{ agent: string; text: string }> };
+  assert.ok(panelJson.rows.some(r => r.agent === 'workbuddy' && r.text.includes('WorkBuddy 验证通过')));
+
+  // Detach WorkBuddy cleanly removes only our UserPromptSubmit hook, keeping SessionEnd intact
+  const [detached] = reg.unlinkWorkBuddy(pair.id);
+  assert.equal(detached.workbuddy, undefined);
+  const cfgAfter = read(wbSettings);
+  assert.deepEqual(cfgAfter.sandbox, { enabled: true });
+  assert.deepEqual(cfgAfter.hooks.SessionEnd, [existingSessionEnd]);
+  assert.equal(cfgAfter.hooks.UserPromptSubmit, undefined);
+  assert.deepEqual(invokeWb(wbEvent), {});
+});

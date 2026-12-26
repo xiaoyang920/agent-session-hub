@@ -47,7 +47,7 @@ export function summarizeToolArgs(name: string, args?: Record<string, unknown>):
 
 export interface PlanStep {
   title: string;
-  status: 'done' | 'in_progress' | 'pending' | 'unknown';
+  status: 'done' | 'in_progress' | 'pending' | 'failed' | 'skipped' | 'unknown';
 }
 
 export function readPlan(tool: CanonicalToolCall): PlanStep[] | undefined {
@@ -66,7 +66,7 @@ export function readPlan(tool: CanonicalToolCall): PlanStep[] | undefined {
     steps.push({
       title: redact(title.trim()),
       status: status === 'completed' || status === 'done' ? 'done'
-        : status === 'in_progress' || status === 'pending' ? status : 'unknown',
+        : status === 'in_progress' || status === 'pending' || status === 'failed' || status === 'skipped' ? status : 'unknown',
     });
   }
   return steps;

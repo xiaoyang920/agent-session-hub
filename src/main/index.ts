@@ -8,7 +8,7 @@ import { HistoryPanel } from '../core/history-panel';
 import { NativeCopies } from '../core/native-copy';
 import { SessionHubRegistry } from '../core/registry';
 import { initSqliteFallback } from '../core/sqlite-reader';
-import type { AgentId, ChatAgent } from '../shared/ir';
+import type { AgentId, ChatAgent, DesktopAgent } from '../shared/ir';
 import type { HandoffOptions, LocalFilePreview } from '../shared/types';
 
 let mainWindow: BrowserWindow | null = null;
@@ -105,12 +105,25 @@ function registerIpcHandlers(): void {
     if (!links.length) panel.close();
     return links;
   });
+  ipcMain.handle('hub:link-workbuddy', (_e, linkId: string, workbuddyUid: string) => {
+    panel.revoke(linkId);
+    return registry.linkWorkBuddy(linkId, workbuddyUid);
+  });
+  ipcMain.handle('hub:unlink-workbuddy', (_e, linkId: string) => {
+    panel.revoke(linkId);
+    return registry.unlinkWorkBuddy(linkId);
+  });
+  ipcMain.handle('hub:open-desktop-app', (_e, agent: DesktopAgent) => openDesktop(agent));
   ipcMain.handle('hub:overview', (_evt, forceRefresh: boolean) => {
     return registry.getOverview(getMcpEntryPath(), forceRefresh);
   });
 
   ipcMain.handle('hub:session', (_evt, uid: string) => {
     return registry.getSession(uid);
+  });
+
+  ipcMain.handle('hub:sync-native', (_evt, uid: string, stamp?: string) => {
+    return registry.syncNative(uid, stamp);
   });
 
   ipcMain.handle('hub:search', (_evt, query: string, agent?: AgentId | 'all', workspace?: string) => {
@@ -131,8 +144,8 @@ function registerIpcHandlers(): void {
     return registry.chats.create(workspace, source ?? undefined);
   });
   ipcMain.handle('hub:sync-chat', (_e, uid: string, offset: number, revision?: number) => registry.chats.sync(uid, offset, revision));
-  ipcMain.handle('hub:preview-chat', (_e, uid: string, agent: ChatAgent, text: string, desktop?: boolean) =>
-    registry.chats.preview(uid, agent, text, desktop));
+  ipcMain.handle('hub:preview-chat', (_e, uid: string, agent: DesktopAgent, text: string, desktop?: boolean, images?: string[]) =>
+    registry.chats.preview(uid, agent, text, desktop, images));
   ipcMain.handle('hub:direct-status', () => direct.status());
   ipcMain.handle('hub:direct-models', (_e, refresh) => direct.models(refresh === true));
   ipcMain.handle('hub:direct-install', () => {
@@ -141,25 +154,60 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle('hub:direct-open', (_e, uid: string, id: string, agent: ChatAgent) => openDirect(uid, id, agent));
   ipcMain.handle('hub:direct-dismiss', (_e, uid: string, id: string) => registry.chats.dismissDirect(uid, id));
-  ipcMain.handle('hub:direct-send', (_e, uid: string, id: string, agent: ChatAgent, text: string, offset: number, model?: string) => {
+  ipcMain.handle('hub:clear-failure', (_e, uid: string) => registry.chats.clearFailure(uid));
+  ipcMain.handle('hub:direct-send', (_e, uid: string, id: string, agent: ChatAgent, text: string, offset: number, model?: string, images?: string[]) => {
     const link = registry.bridge.directLink(uid, id, agent);
     const status = direct.status();
     if (agent === 'antigravity' && !status.online) throw Error('请在 Antigravity 的 Automations 启用 Session Hub Direct。未发送。');
     if (agent === 'antigravity' && model !== undefined && !status.modelSelection)
       throw Error('请更新并重新启用 Session Hub Direct 后再指定模型。未发送。');
     if (agent === 'codex' && !status.codex) throw Error('未找到支持 queue 的 Codex。未发送。');
-    const result = registry.chats.sendDirect(link, agent, text, offset, direct.dispatch, model);
+    const result = registry.chats.sendDirect(link, agent, text, offset, direct.dispatch, model, images);
     monitoring.add(uid);
     return result;
   });
-  ipcMain.handle('hub:desktop-chat', (_e, uid: string, agent: ChatAgent, text: string) => {
-    const message = registry.chats.prepareDesktop(uid, agent, text);
+  ipcMain.handle('hub:desktop-chat', (_e, uid: string, agent: DesktopAgent, text: string, images?: string[]) => {
+    const message = registry.chats.prepareDesktop(uid, agent, text, images);
     clipboard.writeText(message);
     return openDesktop(agent);
   });
   ipcMain.handle('hub:cancel-desktop-chat', (_e, uid: string) => registry.chats.cancelDesktop(uid));
-  ipcMain.handle('hub:send-chat', (_e, uid: string, agent: ChatAgent, text: string, offset: number, reset?: boolean) =>
-    registry.chats.send(uid, agent, text, offset, reset));
+  ipcMain.handle('hub:send-chat', (_e, uid: string, agent: ChatAgent, text: string, offset: number, reset?: boolean, images?: string[]) =>
+    registry.chats.send(uid, agent, text, offset, reset, images));
+  ipcMain.handle('hub:save-attachment', (_e, uid: string, name: string, dataUrl: string) =>
+    registry.chats.saveAttachment(uid, name, dataUrl));
+  ipcMain.handle('hub:pick-images', async (_e, uid: string) => {
+    const result = await dialog.showOpenDialog({
+      title: '选择要发送的图片',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+    });
+    if (result.canceled || !result.filePaths.length) return [];
+    return result.filePaths.slice(0, 6).map(file => registry.chats.importAttachmentFile(uid, file));
+  });
+  ipcMain.handle('hub:read-image', (_e, rawPath: string): string | null => {
+    if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) return null;
+    try {
+      const resolved = fs.realpathSync(normalizeLocalFilePath(rawPath));
+      const allowedRoots = [
+        path.join(registry.paths.hubDataDir, 'threads'),
+        registry.paths.antigravityBrainDir,
+        path.join(registry.paths.workbuddyDir, 'blobs'),
+      ].filter(r => fs.existsSync(r)).map(r => fs.realpathSync(r));
+      if (!allowedRoots.some(root => resolved.startsWith(root.endsWith(path.sep) ? root : root + path.sep))) {
+        return null;
+      }
+      const ext = path.extname(resolved).toLowerCase();
+      const mimeMap: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
+      const mime = mimeMap[ext];
+      if (!mime) return null;
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile() || stat.size > 15 * 1024 * 1024) return null;
+      return `data:${mime};base64,${fs.readFileSync(resolved).toString('base64')}`;
+    } catch {
+      return null;
+    }
+  });
   ipcMain.handle('hub:constraints', (_e, uid: string, text: string) => registry.chats.saveConstraints(uid, text));
   ipcMain.handle('hub:stop-chat', (_e, uid: string) => registry.chats.stop(uid));
 
@@ -168,7 +216,7 @@ function registerIpcHandlers(): void {
     // For Antigravity Desktop with long handoff packets, place the clean 3-line file-pointer
     // instruction on the clipboard so pasting is instant (full text remains 1-click away in toast).
     const useShortClip =
-      result.targetAgent === 'antigravity' &&
+      (result.targetAgent === 'antigravity' || result.targetAgent === 'workbuddy') &&
       Boolean(result.shortPrompt) &&
       result.handoffPrompt.length > 4000;
     const clipText = useShortClip ? result.shortPrompt! : result.handoffPrompt;

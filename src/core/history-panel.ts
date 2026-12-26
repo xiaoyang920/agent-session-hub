@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
-import type { CanonicalSession, ChatAgent } from '../shared/ir';
+import type { CanonicalSession, DesktopAgent } from '../shared/ir';
 import type { HistoryPanelData, PanelMessage } from '../shared/types';
 import { redact } from './message-text';
 import type { SessionHubRegistry } from './registry';
@@ -12,7 +12,7 @@ import { walkFiles } from './paths';
 const host = '127.0.0.1';
 const invalid = /^(?:【Session Hub · 来自 |::browser-complete\{|<send_user_message_question_reply>|<turn_aborted>|<hook_context>|<environment_context>)/;
 
-export function panelMessages(s: CanonicalSession, agent: ChatAgent): PanelMessage[] {
+export function panelMessages(s: CanonicalSession, agent: DesktopAgent): PanelMessage[] {
   const rows: PanelMessage[] = [];
   for (const [i, m] of s.messages.entries()) {
     if (m.role !== 'user' && m.role !== 'assistant') continue;
@@ -94,7 +94,7 @@ export class HistoryPanel {
     const cxFiles = walkFiles(paths.codexSessionsDir,
       f => f.includes(link.codex.id) && /\.jsonl(\.zst)?$/.test(f), 5);
     if (!cxFiles.length) cxFiles.push(link.codex.file);
-    const logs = [agFile, ...(fs.existsSync(full) ? [full] : []), ...cxFiles];
+    const logs = [agFile, ...(fs.existsSync(full) ? [full] : []), ...cxFiles, ...(link.workbuddy && fs.existsSync(link.workbuddy.file) ? [link.workbuddy.file] : [])];
     const key = logs.map(stamp).join('|');
     const cached = this.cache.get(link.id);
     if (cached?.stamp === key) return cached;
@@ -114,7 +114,13 @@ export class HistoryPanel {
         if (other?.role === m.role && other.timestamp === m.timestamp && other.text.length > m.text.length) m.text = other.text;
       }
     }
-    const rows = mergePanel(panelMessages(cx, 'codex'), panelMessages(ag, 'antigravity'));
+    let rows = mergePanel(panelMessages(cx, 'codex'), panelMessages(ag, 'antigravity'));
+    if (link.workbuddy && fs.existsSync(link.workbuddy.file)) {
+      const wb = this.registry.getSession('workbuddy:' + link.workbuddy.id);
+      if (wb && wb.workspacePath && fs.realpathSync(wb.workspacePath) === link.workspace) {
+        rows = mergePanel(rows, panelMessages(wb, 'workbuddy'));
+      }
+    }
     const data = { project: path.basename(link.workspace), rows };
     const snapshot = { stamp: key, version: createHash('sha256').update(JSON.stringify(data)).digest('hex'), data };
     this.cache.set(link.id, snapshot);

@@ -36,6 +36,7 @@ function collectMemberUids(
     if (link.thread === unified.uid) {
       uids.add(`codex:${link.codex.id}`);
       uids.add(`antigravity:${link.antigravity.id}`);
+      if (link.workbuddy) uids.add(`workbuddy:${link.workbuddy.id}`);
     }
   }
 
